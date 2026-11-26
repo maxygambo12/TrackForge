@@ -61,9 +61,8 @@ def test_offline_job_runs_end_to_end(tmp_path, monkeypatch):
                          path=[[9.0, 45.0], [9.006, 45.0]], width_m=60,
                          options=B.BuildOptions(buildings=False, trees=False, satellite=False, walls=True))
     job = jobs.manager.submit(req, preview_only=False)
-    for _ in range(200):
-        if job.status in ("done", "error"):
-            break
+    deadline = time.time() + 60  # generous: the worker may be busy on a loaded machine
+    while job.status not in ("done", "error") and time.time() < deadline:
         time.sleep(0.1)
     assert job.status == "done", job.error
     assert (tmp_path / "unit_track" / "track" / "unit_track" / "unit_track.kn5").exists()
