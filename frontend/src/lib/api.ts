@@ -2,14 +2,18 @@ import type { FeatureCollection } from "geojson";
 
 export type LonLat = [number, number];
 
+export type PlaceKind = "track" | "road" | "place" | "poi" | "address" | "region" | "coords";
+
 export interface GeocodeResult {
   name: string;
+  label: string;
   lat: number;
   lon: number;
-  type?: string;
+  kind: PlaceKind;
+  source: string;
+  sources: string[];
   bbox: [number, number, number, number] | null; // w, s, e, n
-  country?: string | null;
-  city?: string | null;
+  score: number;
 }
 
 export interface SnapResult {
@@ -45,7 +49,15 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => req<Health>("/api/health"),
-  geocode: (q: string) => req<GeocodeResult[]>(`/api/geocode?q=${encodeURIComponent(q)}`),
+  geocode: (q: string, opts: { center?: LonLat; deep?: boolean; signal?: AbortSignal } = {}) => {
+    const p = new URLSearchParams({ q, limit: "8" });
+    if (opts.center) {
+      p.set("lon", opts.center[0].toFixed(4));
+      p.set("lat", opts.center[1].toFixed(4));
+    }
+    if (opts.deep) p.set("deep", "true");
+    return req<GeocodeResult[]>(`/api/geocode?${p}`, { signal: opts.signal });
+  },
   snap: (waypoints: LonLat[]) =>
     req<SnapResult>("/api/snap", { method: "POST", body: JSON.stringify({ waypoints }) }),
   roadsInArea: (polygon: LonLat[]) =>

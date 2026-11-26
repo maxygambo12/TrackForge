@@ -51,7 +51,7 @@ Restart `start.bat` after editing `.env`; Vite reads it only at startup. The Map
 
 ## Using it
 
-1. **Find a place.** Search a town or road name (Nominatim), or paste `lat, lon`.
+1. **Find a place.** Start typing and suggestions appear as you go. Search is typo-tolerant and accent-insensitive ("col de turni" finds Col de Turini, "nurburgring nordschliefe" finds the Nordschleife) and biased toward the area you're looking at. Circuits are matched explicitly. Use ↑/↓ and Enter to pick a suggestion. Pressing Enter on new text runs a deeper search that also queries Nominatim. Coordinates work in decimal (`43.7384, 7.4246`), DMS (`43°44'18"N 7°25'25"E`) or as Google Maps, OpenStreetMap or Apple Maps links. Recent searches show up when the box is empty.
 2. **Draw it.**
    - *Road mode:* click along a road. Each click snaps to the nearest OSM centerline within 150 m, and consecutive points are routed along the road network with Dijkstra. Green marks the start and red the finish. **Reverse** flips the driving direction. The slider (50–1000 m each side) sets how much terrain is kept and is shown as the orange corridor. Ending near the start point (closer than 25 m, on a road longer than 300 m) makes a loop.
    - *Area mode:* click polygon corners, then click the first point or double-click to close the shape. Every drivable OSM road inside it is loaded.
@@ -75,6 +75,7 @@ Deep links: `http://localhost:5173/#maps` opens My maps, and `#preview=<track_id
 
 | Step | What happens |
 |---|---|
+| Search | Photon (komoot) plus Mapbox Geocoding v6 in parallel, plus Nominatim on Enter. Results are merged and re-ranked locally (fuzzy match, feature type, distance from the view). A failing provider is skipped for 60 s. |
 | Fetching OSM | Overpass: drivable `highway=*` ways (cached on disk per 0.02° tile), plus buildings and vegetation for the selection |
 | Elevation | AWS Terrain Tiles (Terrarium PNG, zoom 15→12 depending on size), stitched and bilinearly sampled, cached on disk |
 | Centerlines | Projected to a local transverse-Mercator frame centred on the selection. Resampled every 2 m and smoothed. Widths come from OSM `width`/`lanes` tags (3.5 m per lane, 5–24 m total). Elevation is smoothed with a moving average and grade-limited to 16%. Area mode pins heights at junctions. |
@@ -127,7 +128,7 @@ frontend/src/
 
 ## Known limitations
 
-- **Mapbox 429:** a token can be valid but still have raster tiles refused with HTTP 429 (for example, an account that isn't fully set up for the Raster Tiles API). TrackForge then falls back to OSM tiles on the map and a procedural grass texture on the terrain, and says so in the UI and build log. Check your account status in the Mapbox console if this happens.
+- **Mapbox endpoints:** satellite imagery comes from the Mapbox **Static Tiles API** (`/styles/v1/mapbox/satellite-v9/tiles/512/...`). Newer accounts get HTTP 429 from the legacy v4 Raster Tiles API (`/v4/mapbox.satellite`), so TrackForge no longer uses it. If Mapbox refuses tiles anyway, the map falls back (satellite → streets → OSM) and builds use a procedural grass texture, with a warning.
 - **Bridges and tunnels:** tunnels are skipped in area mode. Bridges follow the smoothed terrain rather than spanning valleys.
 - **Junctions:** heights are pinned and covered by flat pads (about 2 cm above the ribbons). Complex interchanges can look rough.
 - **No pit lane:** pit boxes share the start-grid positions on the road.
@@ -140,8 +141,8 @@ frontend/src/
 ## Data attribution
 
 - **Roads, buildings, land use:** © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, available under the **Open Database License (ODbL)**. Generated tracks contain derived data. Keep this attribution when sharing them.
-- **Geocoding:** [Nominatim](https://nominatim.org/) / OpenStreetMap (usage policy: at most 1 request per second, which TrackForge enforces).
-- **Basemap and satellite imagery:** © [Mapbox](https://www.mapbox.com/about/maps/), © Maxar, when a token is configured; otherwise standard OSM tiles.
+- **Search:** [Photon](https://photon.komoot.io/) by komoot (OSM data), [Mapbox Geocoding](https://www.mapbox.com/), and [Nominatim](https://nominatim.org/) / OpenStreetMap. Nominatim is used only on explicit searches, never for autocomplete, and is limited to 1 request per second, per its usage policy.
+- **Basemap and satellite imagery:** © [Mapbox](https://www.mapbox.com/about/maps/), © Maxar (Static Tiles API), when a token is configured; otherwise standard OSM tiles.
 - **Elevation:** [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) (Terrarium encoding). Sources include SRTM, USGS 3DEP/NED, GMTED2010, ETOPO1 and others; see the dataset's [attribution](https://github.com/tilezen/joerd/blob/master/docs/attribution.md).
 
 TrackForge is an independent project and is not affiliated with Kunos Simulazioni, Assetto Corsa, BeamNG, Mapbox or any track-generation service. All textures are procedurally generated.

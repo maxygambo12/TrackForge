@@ -15,7 +15,7 @@ from shapely.geometry import LineString, Polygon, mapping
 
 from .config import AC_INSTALL_PATH
 from .pipeline.build import BuildOptions, BuildRequest
-from .services import geocode
+from .services import search
 from .services.installer import InstallError, MARKER, install_track, uninstall_track, zip_track
 from .services.jobs import build_dir, list_maps, load_meta, manager, slugify
 from .services.overpass import OverpassError, roads_in_bbox
@@ -77,11 +77,15 @@ def health():
 
 
 @app.get("/api/geocode")
-def api_geocode(q: str = Query(min_length=2, max_length=200)):
-    try:
-        return geocode.search(q.strip())
-    except Exception as ex:
-        raise HTTPException(502, f"Geocoding failed: {ex}") from ex
+def api_geocode(
+    q: str = Query(min_length=1, max_length=300),
+    lat: float | None = Query(None, ge=-90, le=90),
+    lon: float | None = Query(None, ge=-180, le=180),
+    deep: bool = False,
+    limit: int = Query(8, ge=1, le=15),
+):
+    """Fuzzy search: coordinates/map links, then Photon + Mapbox (+ Nominatim when deep)."""
+    return search.search(q, lat, lon, limit=limit, deep=deep)
 
 
 @app.post("/api/snap")

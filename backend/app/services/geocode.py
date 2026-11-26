@@ -1,4 +1,6 @@
-"""Nominatim geocoding with a small in-memory cache and 1 req/s throttle."""
+"""Nominatim reverse geocoding (country/city for ui_track.json), cached and throttled to 1 req/s.
+
+Forward search lives in search.py."""
 from __future__ import annotations
 
 import threading
@@ -37,32 +39,3 @@ def reverse(lat: float, lon: float) -> dict:
                 "city": a.get("city") or a.get("town") or a.get("village") or a.get("county", "")}
     except Exception:
         return {"country": "", "city": ""}
-
-
-@lru_cache(maxsize=256)
-def search(query: str, limit: int = 6) -> list[dict]:
-    with _lock:  # Nominatim usage policy: max 1 request per second
-        _throttle()
-        r = session.get(
-            NOMINATIM_URL,
-            params={"q": query, "format": "jsonv2", "limit": limit, "addressdetails": 1},
-            timeout=15,
-        )
-    r.raise_for_status()
-    out = []
-    for item in r.json():
-        bbox = item.get("boundingbox")  # [south, north, west, east] as strings
-        out.append(
-            {
-                "name": item.get("display_name", ""),
-                "lat": float(item["lat"]),
-                "lon": float(item["lon"]),
-                "type": item.get("type"),
-                "bbox": [float(bbox[2]), float(bbox[0]), float(bbox[3]), float(bbox[1])] if bbox else None,
-                "country": (item.get("address") or {}).get("country"),
-                "city": (item.get("address") or {}).get("city")
-                or (item.get("address") or {}).get("town")
-                or (item.get("address") or {}).get("village"),
-            }
-        )
-    return out

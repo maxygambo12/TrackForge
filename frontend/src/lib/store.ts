@@ -19,6 +19,7 @@ interface State {
   basemap: Basemap;
   helpOpen: boolean;
   mapboxFailed: boolean;
+  satFailed: boolean;
 
   // Road mode
   waypoints: LonLat[]; // raw clicks (after snapping, these are the snapped positions)
@@ -41,6 +42,7 @@ interface State {
   setBasemap: (b: Basemap) => void;
   setHelp: (o: boolean) => void;
   setMapboxFailed: (v: boolean) => void;
+  setSatFailed: (v: boolean) => void;
   setWidth: (w: number) => void;
   setName: (n: string) => void;
   setOption: (k: keyof Options, v: boolean) => void;
@@ -100,6 +102,7 @@ export const useStore = create<State>((set, get) => {
     basemap: "satellite",
     helpOpen: false,
     mapboxFailed: false,
+    satFailed: false,
     waypoints: [],
     path: [],
     snapping: false,
@@ -117,6 +120,7 @@ export const useStore = create<State>((set, get) => {
     setBasemap: (basemap) => set({ basemap }),
     setHelp: (helpOpen) => set({ helpOpen }),
     setMapboxFailed: (mapboxFailed) => set({ mapboxFailed }),
+    setSatFailed: (satFailed) => set({ satFailed }),
     setWidth: (widthM) => set({ widthM }),
     setName: (name) => set({ name }),
     setOption: (k, v) => set({ options: { ...get().options, [k]: v } }),

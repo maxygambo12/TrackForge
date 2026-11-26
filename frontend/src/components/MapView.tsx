@@ -21,7 +21,8 @@ function buildStyle(): StyleSpecification {
     ? {
         satellite: {
           type: "raster",
-          tiles: [`https://api.mapbox.com/v4/mapbox.satellite/{z}/{x}/{y}@2x.jpg90?access_token=${TOKEN}`],
+          // Static Tiles API: the legacy v4 raster endpoint is refused for newer accounts.
+          tiles: [`https://api.mapbox.com/styles/v1/mapbox/satellite-v9/tiles/512/{z}/{x}/{y}?access_token=${TOKEN}`],
           tileSize: 512,
           maxzoom: 22,
           attribution: '© <a href="https://www.mapbox.com/about/maps/">Mapbox</a> © <a href="https://www.maxar.com/">Maxar</a>',
@@ -129,8 +130,9 @@ export default function MapView() {
 
       const mb = HAS_MAPBOX && !s.mapboxFailed;
       if (HAS_MAPBOX) {
-        map.setLayoutProperty("satellite", "visibility", mb && s.basemap === "satellite" ? "visible" : "none");
-        map.setLayoutProperty("streets", "visibility", mb && s.basemap === "streets" ? "visible" : "none");
+        const sat = mb && !s.satFailed && s.basemap === "satellite";
+        map.setLayoutProperty("satellite", "visibility", sat ? "visible" : "none");
+        map.setLayoutProperty("streets", "visibility", mb && !sat ? "visible" : "none");
       }
       map.setLayoutProperty("osm", "visibility", mb ? "none" : "visible");
     };
@@ -147,9 +149,12 @@ export default function MapView() {
       const status = ev.error?.status;
       if ((ev.sourceId === "satellite" || ev.sourceId === "streets") && status && [401, 403, 429].includes(status)) {
         const st = useStore.getState();
-        if (!st.mapboxFailed) {
+        if (ev.sourceId === "satellite" && !st.satFailed) {
+          st.setSatFailed(true);
+          st.showToast(`Mapbox refused satellite tiles (HTTP ${status}). Showing streets instead.`, "error");
+        } else if (ev.sourceId === "streets" && !st.mapboxFailed) {
           st.setMapboxFailed(true);
-          st.showToast(`Mapbox refused map tiles (HTTP ${status}). Showing OpenStreetMap instead; check your Mapbox account/token.`, "error");
+          st.showToast(`Mapbox refused map tiles (HTTP ${status}). Showing OpenStreetMap instead; check your Mapbox token.`, "error");
         }
       }
     });
