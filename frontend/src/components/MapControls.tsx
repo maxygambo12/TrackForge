@@ -8,6 +8,8 @@ import { Icon } from "./Icon";
 
 export default function MapControls() {
   const basemap = useStore((s) => s.basemap);
+  const mapboxFailed = useStore((s) => s.mapboxFailed);
+  const mbOk = HAS_MAPBOX && !mapboxFailed;
   const setBasemap = useStore((s) => s.setBasemap);
   const showToast = useStore((s) => s.showToast);
   const [q, setQ] = useState("");
@@ -83,14 +85,14 @@ export default function MapControls() {
       <div className="map-tools">
         <div className="seg small" role="tablist" aria-label="Basemap">
           <button
-            className={basemap === "satellite" ? "on" : ""}
+            className={mbOk && basemap === "satellite" ? "on" : ""}
             onClick={() => setBasemap("satellite")}
-            disabled={!HAS_MAPBOX}
-            title={HAS_MAPBOX ? "Satellite imagery" : "Add MAPBOX_TOKEN to .env to enable satellite imagery"}
+            disabled={!mbOk}
+            title={mbOk ? "Satellite imagery" : HAS_MAPBOX ? "Mapbox refused tiles for this token" : "Add MAPBOX_TOKEN to .env to enable satellite imagery"}
           >
             Satellite
           </button>
-          <button className={basemap === "streets" || !HAS_MAPBOX ? "on" : ""} onClick={() => setBasemap("streets")}>
+          <button className={basemap === "streets" || !mbOk ? "on" : ""} onClick={() => setBasemap("streets")}>
             Streets
           </button>
         </div>

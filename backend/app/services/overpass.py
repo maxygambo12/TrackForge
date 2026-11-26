@@ -47,15 +47,18 @@ def _tile_lock(key: str) -> threading.Lock:
 
 def _query(bbox: tuple[float, float, float, float]) -> dict:
     w, s, e, n = bbox
-    q = (
+    return _query_raw(
         "[out:json][timeout:60];"
         f'way["highway"~"^({DRIVABLE})$"]["area"!="yes"]({s},{w},{n},{e});'
         "out body geom;"
     )
+
+
+def _query_raw(q: str) -> dict:
     last_err: Exception | None = None
     for attempt in range(5):
         try:
-            r = session.post(OVERPASS_URL, data={"data": q}, timeout=90)
+            r = session.post(OVERPASS_URL, data={"data": q}, timeout=150)
             if r.status_code in (429, 504):
                 last_err = OverpassError(f"Overpass busy (HTTP {r.status_code})")
                 time.sleep(3 + attempt * 4)

@@ -18,6 +18,7 @@ interface State {
   mode: DrawMode;
   basemap: Basemap;
   helpOpen: boolean;
+  mapboxFailed: boolean;
 
   // Road mode
   waypoints: LonLat[]; // raw clicks (after snapping, these are the snapped positions)
@@ -39,6 +40,7 @@ interface State {
   setMode: (m: DrawMode) => void;
   setBasemap: (b: Basemap) => void;
   setHelp: (o: boolean) => void;
+  setMapboxFailed: (v: boolean) => void;
   setWidth: (w: number) => void;
   setName: (n: string) => void;
   setOption: (k: keyof Options, v: boolean) => void;
@@ -97,6 +99,7 @@ export const useStore = create<State>((set, get) => {
     mode: "road",
     basemap: "satellite",
     helpOpen: false,
+    mapboxFailed: false,
     waypoints: [],
     path: [],
     snapping: false,
@@ -113,6 +116,7 @@ export const useStore = create<State>((set, get) => {
     setMode: (mode) => set({ mode }),
     setBasemap: (basemap) => set({ basemap }),
     setHelp: (helpOpen) => set({ helpOpen }),
+    setMapboxFailed: (mapboxFailed) => set({ mapboxFailed }),
     setWidth: (widthM) => set({ widthM }),
     setName: (name) => set({ name }),
     setOption: (k, v) => set({ options: { ...get().options, [k]: v } }),

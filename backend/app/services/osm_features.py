@@ -1,0 +1,125 @@
+"""Buildings and vegetation areas from Overpass, cached per (rounded) bbox."""
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+
+from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import polygonize, unary_union
+
+from ..config import CACHE_DIR
+from .overpass import _query_raw
+
+CACHE = CACHE_DIR / "overpass_features"
+CACHE.mkdir(parents=True, exist_ok=True)
+
+TREE_LANDUSE = {"forest", "orchard", "vineyard"}
+TREE_NATURAL = {"wood", "scrub", "tree_row"}
+TREE_LEISURE = {"park", "garden", "nature_reserve"}
+
+
+@dataclass
+class Building:
+    polygon: Polygon  # lon/lat
+    height: float | None
+    levels: float | None
+
+
+@dataclass
+class Features:
+    buildings: list[Building]
+    tree_areas: list[tuple[Polygon, float]]  # (lon/lat polygon, density per m2)
+    tree_points: list[Point]
+    tree_rows: list[LineString]
+
+
+def _num(v) -> float | None:
+    if v is None:
+        return None
+    try:
+        return float(str(v).split(";")[0].replace("m", "").strip())
+    except ValueError:
+        return None
+
+
+def _query(bbox) -> dict:
+    w, s, e, n = (round(v, 4) for v in bbox)
+    key = hashlib.sha1(f"{w},{s},{e},{n}".encode()).hexdigest()[:16]
+    path = CACHE / f"feat_{key}.json"
+    if path.exists():
+        return json.loads(path.read_text("utf-8"))
+    b = f"({s},{w},{n},{e})"
+    q = (
+        "[out:json][timeout:120];("
+        f'way["building"]{b};relation["building"]["type"="multipolygon"]{b};'
+        f'way["landuse"~"^(forest|orchard|vineyard)$"]{b};relation["landuse"="forest"]{b};'
+        f'way["natural"~"^(wood|scrub|tree_row)$"]{b};relation["natural"="wood"]{b};'
+        f'way["leisure"~"^(park|garden|nature_reserve)$"]{b};'
+        f'node["natural"="tree"]{b};'
+        ");out body geom;"
+    )
+    data = _query_raw(q)
+    path.write_text(json.dumps(data), "utf-8")
+    return data
+
+
+def _ring(geom) -> list[tuple[float, float]]:
+    return [(p["lon"], p["lat"]) for p in geom if p]
+
+
+def fetch_features(bbox) -> Features:
+    data = _query(bbox)
+    buildings: list[Building] = []
+    areas: list[tuple[Polygon, float]] = []
+    points: list[Point] = []
+    rows: list[LineString] = []
+
+    def classify(tags) -> float | None:
+        if tags.get("landuse") in TREE_LANDUSE or tags.get("natural") in ("wood",):
+            return 1 / 60.0
+        if tags.get("natural") == "scrub":
+            return 1 / 150.0
+        if tags.get("leisure") in TREE_LEISURE:
+            return 1 / 300.0
+        return None
+
+    for el in data.get("elements", []):
+        tags = el.get("tags", {})
+        t = el.get("type")
+        if t == "node":
+            points.append(Point(el["lon"], el["lat"]))
+            continue
+        polys: list[Polygon] = []
+        if t == "way" and el.get("geometry"):
+            ring = _ring(el["geometry"])
+            if tags.get("natural") == "tree_row":
+                if len(ring) >= 2:
+                    rows.append(LineString(ring))
+                continue
+            if len(ring) >= 4 and ring[0] == ring[-1]:
+                polys = [Polygon(ring)]
+        elif t == "relation":
+            outers = [LineString(_ring(m["geometry"])) for m in el.get("members", [])
+                      if m.get("role") == "outer" and m.get("geometry") and len(m["geometry"]) >= 2]
+            inners = [LineString(_ring(m["geometry"])) for m in el.get("members", [])
+                      if m.get("role") == "inner" and m.get("geometry") and len(m["geometry"]) >= 2]
+            if outers:
+                outer = unary_union(list(polygonize(unary_union(outers))))
+                if inners:
+                    outer = outer.difference(unary_union(list(polygonize(unary_union(inners)))))
+                polys = [g for g in getattr(outer, "geoms", [outer]) if isinstance(g, Polygon)]
+        polys = [p if p.is_valid else p.buffer(0) for p in polys]
+        polys = [g for p in polys for g in getattr(p, "geoms", [p]) if isinstance(g, Polygon) and not g.is_empty]
+        if not polys:
+            continue
+        if "building" in tags:
+            h = _num(tags.get("height")) or _num(tags.get("building:height"))
+            lv = _num(tags.get("building:levels"))
+            for p in polys:
+                buildings.append(Building(p, h, lv))
+        else:
+            d = classify(tags)
+            if d:
+                areas.extend((p, d) for p in polys)
+    return Features(buildings, areas, points, rows)

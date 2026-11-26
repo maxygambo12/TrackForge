@@ -5,6 +5,7 @@ shapely>=2.0
 pyproj>=3.6
 trimesh>=4.0
 pillow>=10.0
+scipy>=1.11
 requests>=2.31
 python-dotenv>=1.0
 pytest>=8.0

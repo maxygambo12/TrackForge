@@ -1,6 +1,9 @@
 import { useEffect, useRef } from "react";
-import { Map as MLMap, type GeoJSONSource, type StyleSpecification } from "maplibre-gl";
+import { Map as MLMap, setWorkerUrl, type GeoJSONSource, type StyleSpecification } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
+// MapLibre 6 derives its worker URL from import.meta.url, which Vite's dep
+// pre-bundling breaks. Point it at the (self-contained) worker module explicitly.
+import workerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 import type { Feature, FeatureCollection } from "geojson";
 import { useStore } from "../lib/store";
 import { closedPolygon, corridor } from "../lib/geo";
@@ -8,6 +11,7 @@ import { setMap } from "../lib/mapRef";
 
 const TOKEN = (import.meta.env.MAPBOX_TOKEN as string | undefined)?.trim() || "";
 export const HAS_MAPBOX = TOKEN.length > 0;
+setWorkerUrl(workerUrl);
 
 const ORANGE = "#ff7a1a";
 const EMPTY: FeatureCollection = { type: "FeatureCollection", features: [] };
@@ -30,27 +34,24 @@ function buildStyle(): StyleSpecification {
           attribution: '© <a href="https://www.mapbox.com/about/maps/">Mapbox</a> © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
         },
       }
-    : {
-        // No token: both layers fall back to the standard OSM raster tiles.
-        streets: {
-          type: "raster",
-          tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
-          tileSize: 256,
-          maxzoom: 19,
-          attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-        },
-      };
+    : {};
+  // OSM raster is always available as the fallback basemap.
+  sources.osm = {
+    type: "raster",
+    tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+    tileSize: 256,
+    maxzoom: 19,
+    attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+  };
 
   const layers: StyleSpecification["layers"] = [
     { id: "bg", type: "background", paint: { "background-color": "#0f1115" } },
   ];
-  if (HAS_MAPBOX) layers.push({ id: "satellite", type: "raster", source: "satellite" });
-  layers.push({
-    id: "streets",
-    type: "raster",
-    source: "streets",
-    layout: { visibility: HAS_MAPBOX ? "none" : "visible" },
-  });
+  if (HAS_MAPBOX) {
+    layers.push({ id: "satellite", type: "raster", source: "satellite" });
+    layers.push({ id: "streets", type: "raster", source: "streets", layout: { visibility: "none" } });
+  }
+  layers.push({ id: "osm", type: "raster", source: "osm", layout: { visibility: HAS_MAPBOX ? "none" : "visible" } });
 
   return { version: 8, sources, layers };
 }
@@ -126,10 +127,12 @@ export default function MapView() {
       );
       src("area-roads").setData(area && s.areaRoads ? s.areaRoads : EMPTY);
 
+      const mb = HAS_MAPBOX && !s.mapboxFailed;
       if (HAS_MAPBOX) {
-        map.setLayoutProperty("satellite", "visibility", s.basemap === "satellite" ? "visible" : "none");
-        map.setLayoutProperty("streets", "visibility", s.basemap === "streets" ? "visible" : "none");
+        map.setLayoutProperty("satellite", "visibility", mb && s.basemap === "satellite" ? "visible" : "none");
+        map.setLayoutProperty("streets", "visibility", mb && s.basemap === "streets" ? "visible" : "none");
       }
+      map.setLayoutProperty("osm", "visibility", mb ? "none" : "visible");
     };
 
     map.on("load", () => {
@@ -137,6 +140,19 @@ export default function MapView() {
       sync();
     });
     const unsub = useStore.subscribe(sync);
+
+    // If Mapbox refuses tiles (bad token, rate limit, account not activated), fall back to OSM.
+    map.on("error", (e) => {
+      const ev = e as unknown as { sourceId?: string; error?: { status?: number } };
+      const status = ev.error?.status;
+      if ((ev.sourceId === "satellite" || ev.sourceId === "streets") && status && [401, 403, 429].includes(status)) {
+        const st = useStore.getState();
+        if (!st.mapboxFailed) {
+          st.setMapboxFailed(true);
+          st.showToast(`Mapbox refused map tiles (HTTP ${status}). Showing OpenStreetMap instead; check your Mapbox account/token.`, "error");
+        }
+      }
+    });
 
     map.on("click", (e) => {
       const s = useStore.getState();
