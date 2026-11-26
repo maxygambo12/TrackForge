@@ -2,6 +2,7 @@ import { useMemo, type ReactNode } from "react";
 import { useStore, type Options } from "../lib/store";
 import { areaKm2, closedPolygon, corridor, pathLengthKm, roadsLengthKm, slugify } from "../lib/geo";
 import { Icon } from "./Icon";
+import { useBuild } from "../lib/builds";
 
 const OPTION_LABELS: { key: keyof Options; label: string; hint: string }[] = [
   { key: "buildings", label: "Buildings", hint: "OSM footprints, extruded" },
@@ -24,6 +25,7 @@ function Step({ n, title, children }: { n: string; title: string; children: Reac
 
 export default function SidePanel() {
   const s = useStore();
+  const startBuild = useBuild((b) => b.start);
   const road = s.mode === "road";
 
   const stats = useMemo(() => {
@@ -163,10 +165,18 @@ export default function SidePanel() {
           </div>
         </div>
         <button
+          className="btn"
+          disabled={!canBuild}
+          title={!hasSelection ? "Draw a road or area first" : !slug ? "Give your track a name" : "Generate the mesh and inspect it in 3D"}
+          onClick={() => void startBuild({ previewOnly: true })}
+        >
+          Preview
+        </button>
+        <button
           className="btn primary build"
           disabled={!canBuild}
           title={!hasSelection ? "Draw a road or area first" : !slug ? "Give your track a name" : ""}
-          onClick={() => s.showToast("The build pipeline is coming in a later phase. Your selection is ready.")}
+          onClick={() => void startBuild({ previewOnly: false })}
         >
           Build it
         </button>
