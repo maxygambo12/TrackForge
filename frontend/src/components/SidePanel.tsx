@@ -3,6 +3,7 @@ import { useStore, type Options } from "../lib/store";
 import { areaKm2, closedPolygon, corridor, pathLengthKm, roadsLengthKm, slugify } from "../lib/geo";
 import { Icon } from "./Icon";
 import { useBuild } from "../lib/builds";
+import WaypointList from "./WaypointList";
 
 const OPTION_LABELS: { key: keyof Options; label: string; hint: string }[] = [
   { key: "buildings", label: "Buildings", hint: "OSM footprints, extruded" },
@@ -44,10 +45,10 @@ export default function SidePanel() {
 
   const hint = road
     ? s.waypoints.length === 0
-      ? "Click on the map to drop points along a road. The path follows the road network."
+      ? "Click the map to set a start point, then click again for the finish. The route follows streets automatically."
       : s.waypoints.length === 1
-        ? "Click further along the road to add the next point."
-        : "Keep clicking to extend the road. Green marks the start, red the finish."
+        ? "Now click where the road should end."
+        : "Click the route to add a via point, drag points to adjust, right-click a point to remove it."
     : s.areaClosed
       ? s.areaLoading
         ? "Loading roads inside the area…"
@@ -73,7 +74,7 @@ export default function SidePanel() {
             {hint}
           </p>
           <div className="btn-row">
-            <button className="btn" onClick={s.undo} disabled={road ? s.waypoints.length === 0 : s.areaPoints.length === 0}>
+            <button className="btn" onClick={s.undo} disabled={road ? !s.canUndo : s.areaPoints.length === 0}>
               <Icon name="undo" /> Undo
             </button>
             {road && (
@@ -85,6 +86,7 @@ export default function SidePanel() {
               <Icon name="trash" /> Clear
             </button>
           </div>
+          {road && <WaypointList />}
           {road && (
             <div className="slider">
               <div className="slider-head">

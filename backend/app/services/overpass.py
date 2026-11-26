@@ -93,21 +93,25 @@ def _tile(ix: int, iy: int) -> list[dict]:
         return ways
 
 
-def roads_in_bbox(bbox: tuple[float, float, float, float], max_tiles: int = 64) -> list[Way]:
+def tile_box(ix: int, iy: int) -> tuple[float, float, float, float]:
+    return ix * TILE_DEG, iy * TILE_DEG, (ix + 1) * TILE_DEG, (iy + 1) * TILE_DEG
+
+
+def roads_in_bbox(bbox: tuple[float, float, float, float], max_tiles: int = 64, tile_filter=None) -> list[Way]:
+    """Roads in a bbox. tile_filter(w, s, e, n) -> bool skips cache tiles the caller doesn't need
+    (e.g. tiles a long diagonal route never touches)."""
     w, s, e, n = bbox
     x0, x1 = math.floor(w / TILE_DEG), math.floor(e / TILE_DEG)
     y0, y1 = math.floor(s / TILE_DEG), math.floor(n / TILE_DEG)
-    count = (x1 - x0 + 1) * (y1 - y0 + 1)
-    if count > max_tiles:
+    tiles = [(ix, iy) for ix in range(x0, x1 + 1) for iy in range(y0, y1 + 1)
+             if tile_filter is None or tile_filter(*tile_box(ix, iy))]
+    if len(tiles) > max_tiles:
         raise OverpassError(
-            f"Selection too large ({count} map tiles, max {max_tiles}). Draw a smaller area."
+            f"Selection too large ({len(tiles)} map tiles, max {max_tiles}). Draw a smaller area."
         )
     seen: dict[int, Way] = {}
-    for ix in range(x0, x1 + 1):
-        for iy in range(y0, y1 + 1):
-            for wd in _tile(ix, iy):
-                if wd["id"] not in seen:
-                    seen[wd["id"]] = Way(
-                        wd["id"], wd["nodes"], [tuple(c) for c in wd["coords"]], wd["tags"]
-                    )
+    for ix, iy in tiles:
+        for wd in _tile(ix, iy):
+            if wd["id"] not in seen:
+                seen[wd["id"]] = Way(wd["id"], wd["nodes"], [tuple(c) for c in wd["coords"]], wd["tags"])
     return list(seen.values())

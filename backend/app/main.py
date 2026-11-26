@@ -15,7 +15,7 @@ from shapely.geometry import LineString, Polygon, mapping
 
 from .config import AC_INSTALL_PATH
 from .pipeline.build import BuildOptions, BuildRequest
-from .services import search
+from .services import directions, search
 from .services.installer import InstallError, MARKER, install_track, uninstall_track, zip_track
 from .services.jobs import build_dir, list_maps, load_meta, manager, slugify
 from .services.overpass import OverpassError, roads_in_bbox
@@ -37,6 +37,11 @@ async def unhandled(_: Request, ex: Exception):
     # Never leak tokens or stack traces to the UI; keep the message short.
     msg = str(ex).split("?access_token")[0][:400] or type(ex).__name__
     return JSONResponse(status_code=500, content={"detail": msg})
+
+
+class RouteRequest(BaseModel):
+    waypoints: list[LonLat] = Field(min_length=1, max_length=200)
+    avoid_motorways: bool = False
 
 
 class SnapRequest(BaseModel):
@@ -96,6 +101,15 @@ def api_snap(req: SnapRequest):
     except OverpassError as ex:
         raise HTTPException(502, str(ex)) from ex
     return snap_path(ways, pts)
+
+
+@app.post("/api/route")
+def api_route(req: RouteRequest):
+    """Route along streets through the points in order (Mapbox -> OSRM -> local Dijkstra)."""
+    try:
+        return directions.route([tuple(p) for p in req.waypoints], req.avoid_motorways)
+    except directions.RouteError as ex:
+        raise HTTPException(502, str(ex)) from ex
 
 
 @app.post("/api/roads-in-area")

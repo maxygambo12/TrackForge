@@ -329,3 +329,39 @@ a.btn.disabled { opacity: 0.4; pointer-events: none; }
 .search-foot { border-top: 1px solid var(--line); margin-top: 4px; }
 .search-empty { padding: 12px 10px; color: var(--muted); font-size: 13px; }
 kbd { font-family: inherit; font-size: 11px; border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; color: var(--text); }
+
+/* ---------- route points ---------- */
+.wp {
+  width: 26px; height: 26px; border-radius: 50%;
+  display: grid; place-items: center; font: 700 11px/1 "Inter", "Segoe UI", sans-serif;
+  background: #fff; color: #1a1a1a; border: 2.5px solid var(--accent); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+  cursor: grab; user-select: none; transition: box-shadow 0.12s, width 0.12s, height 0.12s;
+}
+.wp.start { background: #3ddc84; border-color: #0f5f33; color: #062b16; }
+.wp.end { background: #ff4d4d; border-color: #7a1010; color: #fff; }
+.wp:hover, .wp.hl { width: 32px; height: 32px; font-size: 13px; box-shadow: 0 0 0 4px rgba(255, 122, 26, 0.5), 0 2px 10px rgba(0, 0, 0, 0.6); z-index: 2; }
+.wp:active { cursor: grabbing; }
+
+/* ---------- route point list ---------- */
+.wplist { border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); overflow: hidden; }
+.wplist ol { list-style: none; margin: 0; padding: 4px 0; max-height: 300px; overflow-y: auto; }
+.wprow { padding: 0 8px; }
+.wprow.hl .wpmain { background: var(--panel-2); }
+.wpmain { display: flex; align-items: center; gap: 10px; padding: 6px; border-radius: 8px; }
+.wpbadge {
+  width: 24px; height: 24px; border-radius: 50%; flex: none; border: 2px solid var(--accent); background: #fff;
+  color: #1a1a1a; font-weight: 700; font-size: 11px; display: grid; place-items: center; padding: 0;
+}
+.wpbadge.start { background: #3ddc84; border-color: #0f5f33; color: #062b16; }
+.wpbadge.end { background: #ff4d4d; border-color: #7a1010; color: #fff; }
+.wptext { flex: 1; min-width: 0; display: flex; flex-direction: column; cursor: pointer; }
+.wpname { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wpsub { font-size: 11px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wpactions { display: flex; gap: 0; opacity: 0.35; transition: opacity 0.12s; }
+.wprow:hover .wpactions, .wprow.hl .wpactions { opacity: 1; }
+.icon-btn.sm { width: 24px; height: 24px; border-radius: 6px; }
+.icon-btn:disabled { opacity: 0.3; cursor: default; }
+.icon-btn.danger:hover:not(:disabled) { color: var(--err); }
+.wpleg { margin-left: 17px; border-left: 2px dashed var(--line-2); padding: 1px 0 1px 18px; font-size: 11px; color: var(--muted); }
+.wpfoot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+.wpfoot .check { margin: 0; padding: 2px 4px; font-size: 12.5px; }

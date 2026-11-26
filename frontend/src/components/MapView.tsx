@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { Map as MLMap, setWorkerUrl, type GeoJSONSource, type StyleSpecification } from "maplibre-gl";
+import { Map as MLMap, Marker, setWorkerUrl, type GeoJSONSource, type StyleSpecification } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 // MapLibre 6 derives its worker URL from import.meta.url, which Vite's dep
 // pre-bundling breaks. Point it at the (self-contained) worker module explicitly.
@@ -58,7 +58,7 @@ function buildStyle(): StyleSpecification {
 }
 
 function addOverlays(map: MLMap) {
-  for (const id of ["corridor", "path", "waypoints", "area", "area-verts", "area-roads"]) {
+  for (const id of ["corridor", "path", "area", "area-verts", "area-roads"]) {
     map.addSource(id, { type: "geojson", data: EMPTY });
   }
   map.addLayer({ id: "corridor-fill", type: "fill", source: "corridor", paint: { "fill-color": ORANGE, "fill-opacity": 0.14 } });
@@ -69,9 +69,36 @@ function addOverlays(map: MLMap) {
   map.addLayer({ id: "area-roads", type: "line", source: "area-roads", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": ORANGE, "line-width": 3 } });
   map.addLayer({ id: "path-casing", type: "line", source: "path", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": "#111", "line-width": 7, "line-opacity": 0.6 } });
   map.addLayer({ id: "path", type: "line", source: "path", layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": ORANGE, "line-width": 4 } });
+  // wide invisible line: makes the route easy to click (to insert a via point)
+  map.addLayer({ id: "path-hit", type: "line", source: "path", paint: { "line-color": "#000", "line-opacity": 0, "line-width": 16 } });
   const vertexPaint = { "circle-radius": 5, "circle-color": "#fff", "circle-stroke-color": ORANGE, "circle-stroke-width": 2.5 };
-  map.addLayer({ id: "waypoints", type: "circle", source: "waypoints", paint: { ...vertexPaint, "circle-color": ["case", ["==", ["get", "role"], "start"], "#3ddc84", ["==", ["get", "role"], "end"], "#ff4d4d", "#ffffff"] } });
   map.addLayer({ id: "area-verts", type: "circle", source: "area-verts", paint: vertexPaint });
+}
+
+/** Label for point i of n: S(tart), 1..k for via points, E(nd). */
+export function wpLabel(i: number, n: number): string {
+  if (i === 0) return "S";
+  if (i === n - 1) return "E";
+  return String(i);
+}
+
+/** Index at which a point clicked on the route should be inserted. */
+function insertIndex(path: [number, number][], wps: [number, number][], p: [number, number]): number {
+  const d2 = (a: [number, number], b: [number, number]) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
+  const nearest = (q: [number, number], from: number) => {
+    let best = from;
+    for (let k = from; k < path.length; k++) if (d2(path[k], q) < d2(path[best], q)) best = k;
+    return best;
+  };
+  const clicked = nearest(p, 0);
+  let idx = 0;
+  let from = 0;
+  for (let i = 0; i < wps.length; i++) {
+    const k = nearest(wps[i], from); // waypoints appear along the path in order
+    from = k;
+    if (k <= clicked) idx = i + 1;
+  }
+  return Math.min(Math.max(idx, 1), wps.length - 1);
 }
 
 function fc(features: Feature[]): FeatureCollection {
@@ -104,17 +131,7 @@ export default function MapView() {
       src("path").setData(
         fc(road && s.path.length > 1 ? [{ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: s.path } }] : []),
       );
-      src("waypoints").setData(
-        fc(
-          road
-            ? s.waypoints.map((c, i, a) => ({
-                type: "Feature",
-                properties: { role: i === 0 ? "start" : i === a.length - 1 ? "end" : "mid" },
-                geometry: { type: "Point", coordinates: c },
-              }))
-            : [],
-        ),
-      );
+      syncMarkers(road ? s.waypoints : [], s.hoverWp);
 
       const area = !road;
       const poly = area && s.areaClosed ? closedPolygon(s.areaPoints) : null;
@@ -137,9 +154,59 @@ export default function MapView() {
       map.setLayoutProperty("osm", "visibility", mb ? "none" : "visible");
     };
 
+    // ---- interactive route points (HTML markers: draggable, right-click to delete) ----
+    const markers: Marker[] = [];
+    let dragging = -1;
+    const makeMarker = () => {
+      const el = document.createElement("div");
+      el.className = "wp";
+      el.title = "Drag to move · Right-click to remove";
+      el.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        useStore.getState().removeWaypoint(Number(el.dataset.i));
+      });
+      el.addEventListener("mouseenter", () => useStore.getState().setHoverWp(Number(el.dataset.i)));
+      el.addEventListener("mouseleave", () => useStore.getState().setHoverWp(null));
+      const m = new Marker({ element: el, draggable: true });
+      m.on("dragstart", () => {
+        dragging = Number(el.dataset.i);
+      });
+      m.on("dragend", () => {
+        const i = dragging;
+        dragging = -1;
+        const ll = m.getLngLat();
+        useStore.getState().moveWaypoint(i, [ll.lng, ll.lat]);
+      });
+      return m;
+    };
+    const syncMarkers = (pts: [number, number][], hover: number | null) => {
+      while (markers.length > pts.length) markers.pop()!.remove();
+      while (markers.length < pts.length) markers.push(makeMarker().setLngLat(pts[markers.length]).addTo(map));
+      pts.forEach((p, i) => {
+        const m = markers[i];
+        const el = m.getElement();
+        el.dataset.i = String(i);
+        const role = pts.length === 1 || i === 0 ? "start" : i === pts.length - 1 ? "end" : "via";
+        // toggle classes: overwriting className would drop MapLibre's own marker positioning classes
+        el.classList.toggle("start", role === "start");
+        el.classList.toggle("via", role === "via");
+        el.classList.toggle("end", role === "end");
+        el.classList.toggle("hl", hover === i);
+        el.textContent = wpLabel(i, pts.length);
+        if (dragging !== i) m.setLngLat(p);
+      });
+    };
+
     map.on("load", () => {
       addOverlays(map);
       sync();
+      map.on("mouseenter", "path-hit", () => {
+        if (useStore.getState().mode === "road") map.getCanvas().style.cursor = "copy";
+      });
+      map.on("mouseleave", "path-hit", () => {
+        map.getCanvas().style.cursor = "crosshair";
+      });
     });
     const unsub = useStore.subscribe(sync);
 
@@ -162,9 +229,15 @@ export default function MapView() {
     map.on("click", (e) => {
       const s = useStore.getState();
       if (s.tab !== "build") return;
+      if ((e.originalEvent.target as HTMLElement | null)?.closest?.(".wp")) return; // clicks on markers
       const p: [number, number] = [e.lngLat.lng, e.lngLat.lat];
       if (s.mode === "road") {
-        s.addWaypoint(p);
+        // Clicking on the route inserts a via point there; elsewhere extends the route.
+        const hit = s.waypoints.length >= 2 && map.getLayer("path-hit")
+          ? map.queryRenderedFeatures([[e.point.x - 6, e.point.y - 6], [e.point.x + 6, e.point.y + 6]], { layers: ["path-hit"] })
+          : [];
+        if (hit.length) s.insertWaypoint(insertIndex(s.path, s.waypoints, p), p);
+        else s.addWaypoint(p);
         return;
       }
       if (s.areaClosed) return;
@@ -191,6 +264,7 @@ export default function MapView() {
 
     return () => {
       unsub();
+      markers.forEach((m) => m.remove());
       setMap(null);
       map.remove();
     };

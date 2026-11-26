@@ -16,6 +16,14 @@ export interface GeocodeResult {
   score: number;
 }
 
+export interface RouteResult {
+  path: LonLat[];
+  snapped: LonLat[];
+  names: string[];
+  legs: number[]; // metres between consecutive points
+  provider: "mapbox" | "osrm" | "local" | "none";
+}
+
 export interface SnapResult {
   path: LonLat[];
   snapped: LonLat[];
@@ -58,6 +66,11 @@ export const api = {
     if (opts.deep) p.set("deep", "true");
     return req<GeocodeResult[]>(`/api/geocode?${p}`, { signal: opts.signal });
   },
+  route: (waypoints: LonLat[], avoidMotorways: boolean) =>
+    req<RouteResult>("/api/route", {
+      method: "POST",
+      body: JSON.stringify({ waypoints, avoid_motorways: avoidMotorways }),
+    }),
   snap: (waypoints: LonLat[]) =>
     req<SnapResult>("/api/snap", { method: "POST", body: JSON.stringify({ waypoints }) }),
   roadsInArea: (polygon: LonLat[]) =>

@@ -22,9 +22,15 @@ interface State {
   satFailed: boolean;
 
   // Road mode
-  waypoints: LonLat[]; // raw clicks (after snapping, these are the snapped positions)
-  path: LonLat[]; // road-following polyline
-  snapping: boolean;
+  waypoints: LonLat[]; // user points, in driving order (snapped onto streets after routing)
+  wpNames: string[]; // street name at each point
+  legs: number[]; // route distance (m) between consecutive points
+  path: LonLat[]; // street-following polyline through all points
+  snapping: boolean; // a route request is in flight
+  routeProvider: string;
+  avoidMotorways: boolean;
+  hoverWp: number | null; // highlighted point (list <-> map)
+  canUndo: boolean;
   widthM: number;
 
   // Area mode
@@ -49,6 +55,12 @@ interface State {
   showToast: (msg: string, kind?: "info" | "error") => void;
 
   addWaypoint: (p: LonLat) => void;
+  insertWaypoint: (index: number, p: LonLat) => void;
+  moveWaypoint: (index: number, p: LonLat) => void;
+  removeWaypoint: (index: number) => void;
+  reorderWaypoint: (from: number, to: number) => void;
+  setAvoidMotorways: (v: boolean) => void;
+  setHoverWp: (i: number | null) => void;
   undo: () => void;
   reverse: () => void;
   clear: () => void;
@@ -59,29 +71,39 @@ interface State {
 
 let snapSeq = 0;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
+const history: LonLat[][] = []; // previous waypoint lists, for undo
 
 export const useStore = create<State>((set, get) => {
-  /** Re-snap the whole waypoint list. Stale responses are ignored. */
-  async function resnap(waypoints: LonLat[]) {
+  /** Route along streets through all points. Stale responses are ignored. */
+  async function reroute(waypoints: LonLat[]) {
     const seq = ++snapSeq;
     if (waypoints.length === 0) {
-      set({ path: [], snapping: false });
+      set({ path: [], wpNames: [], legs: [], snapping: false, routeProvider: "" });
       return;
     }
     set({ snapping: true });
     try {
-      const r = await api.snap(waypoints);
+      const r = await api.route(waypoints, get().avoidMotorways);
       if (seq !== snapSeq) return;
-      set({ path: r.path, waypoints: r.snapped, snapping: false });
-      if (r.unsnapped.length && r.unsnapped.includes(waypoints.length - 1)) {
-        get().showToast("No road within 150 m of that point. It was joined with a straight line.");
-      }
+      set({ path: r.path, waypoints: r.snapped, wpNames: r.names, legs: r.legs, routeProvider: r.provider, snapping: false });
+      const total = r.legs.reduce((a, b) => a + b, 0);
+      if (total > 40000) get().showToast(`Route is ${(total / 1000).toFixed(0)} km. Long roads make large, slow builds.`);
     } catch (e) {
       if (seq !== snapSeq) return;
       // Fall back to straight segments so the user can keep drawing offline.
-      set({ path: waypoints, snapping: false });
-      get().showToast(`Road snapping unavailable: ${(e as Error).message}`, "error");
+      set({ path: waypoints, snapping: false, routeProvider: "straight" });
+      get().showToast(`Couldn't route along streets: ${(e as Error).message}`, "error");
     }
+  }
+
+  /** Apply a new waypoint list (recording undo history) and re-route. */
+  function commit(next: LonLat[]) {
+    history.push(get().waypoints);
+    if (history.length > 100) history.shift();
+    // optimistic: straight lines until the route arrives
+    const names = next.map((p) => get().wpNames[get().waypoints.indexOf(p)] ?? "");
+    set({ waypoints: next, wpNames: names, path: next, canUndo: true, hoverWp: null });
+    void reroute(next);
   }
 
   async function loadAreaRoads(pts: LonLat[]) {
@@ -104,8 +126,14 @@ export const useStore = create<State>((set, get) => {
     mapboxFailed: false,
     satFailed: false,
     waypoints: [],
+    wpNames: [],
+    legs: [],
     path: [],
     snapping: false,
+    routeProvider: "",
+    avoidMotorways: false,
+    hoverWp: null,
+    canUndo: false,
     widthM: 300,
     areaPoints: [],
     areaClosed: false,
@@ -130,34 +158,49 @@ export const useStore = create<State>((set, get) => {
       toastTimer = setTimeout(() => set({ toast: null }), 5000);
     },
 
-    addWaypoint: (p) => {
-      const wps = [...get().waypoints, p];
-      set({ waypoints: wps, path: get().path.length ? [...get().path, p] : [p] });
-      void resnap(wps);
+    addWaypoint: (p) => commit([...get().waypoints, p]),
+    insertWaypoint: (i, p) => {
+      const w = [...get().waypoints];
+      w.splice(i, 0, p);
+      commit(w);
     },
+    moveWaypoint: (i, p) => {
+      const w = [...get().waypoints];
+      w[i] = p;
+      commit(w);
+    },
+    removeWaypoint: (i) => commit(get().waypoints.filter((_, k) => k !== i)),
+    reorderWaypoint: (from, to) => {
+      const w = [...get().waypoints];
+      if (to < 0 || to >= w.length) return;
+      const [p] = w.splice(from, 1);
+      w.splice(to, 0, p);
+      commit(w);
+    },
+    setAvoidMotorways: (avoidMotorways) => {
+      set({ avoidMotorways });
+      if (get().waypoints.length > 1) void reroute(get().waypoints);
+    },
+    setHoverWp: (hoverWp) => set({ hoverWp }),
     undo: () => {
       if (get().mode === "area") {
         const pts = get().areaPoints.slice(0, -1);
         set({ areaPoints: pts, areaClosed: false, areaRoads: null });
         return;
       }
-      const wps = get().waypoints.slice(0, -1);
-      set({ waypoints: wps });
-      void resnap(wps);
+      const prev = history.pop();
+      if (prev === undefined) return;
+      set({ waypoints: prev, path: prev, canUndo: history.length > 0, hoverWp: null });
+      void reroute(prev);
     },
     reverse: () => {
       if (get().mode === "area") return;
-      snapSeq++; // cancel in-flight snaps
-      set({
-        waypoints: [...get().waypoints].reverse(),
-        path: [...get().path].reverse(),
-        snapping: false,
-      });
+      commit([...get().waypoints].reverse()); // re-route: one-way streets differ by direction
     },
     clear: () => {
       snapSeq++;
       if (get().mode === "area") set({ areaPoints: [], areaClosed: false, areaRoads: null });
-      else set({ waypoints: [], path: [], snapping: false });
+      else if (get().waypoints.length) commit([]);
     },
 
     addAreaPoint: (p) => {

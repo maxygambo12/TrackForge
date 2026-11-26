@@ -53,7 +53,12 @@ Restart `start.bat` after editing `.env`; Vite reads it only at startup. The Map
 
 1. **Find a place.** Start typing and suggestions appear as you go. Search is typo-tolerant and accent-insensitive ("col de turni" finds Col de Turini, "nurburgring nordschliefe" finds the Nordschleife) and biased toward the area you're looking at. Circuits are matched explicitly. Use ↑/↓ and Enter to pick a suggestion. Pressing Enter on new text runs a deeper search that also queries Nominatim. Coordinates work in decimal (`43.7384, 7.4246`), DMS (`43°44'18"N 7°25'25"E`) or as Google Maps, OpenStreetMap or Apple Maps links. Recent searches show up when the box is empty.
 2. **Draw it.**
-   - *Road mode:* click along a road. Each click snaps to the nearest OSM centerline within 150 m, and consecutive points are routed along the road network with Dijkstra. Green marks the start and red the finish. **Reverse** flips the driving direction. The slider (50–1000 m each side) sets how much terrain is kept and is shown as the orange corridor. Ending near the start point (closer than 25 m, on a road longer than 300 m) makes a loop.
+   - *Road mode:* click a **start** point, then a **finish** point. TrackForge finds a street route between them automatically, using Mapbox Directions (with your token), the public OSRM server, or an offline Dijkstra router on OSM data, tried in that order. All of them route on OpenStreetMap roads. Google Directions isn't used: it needs billing, and its terms forbid deriving content from its routes.
+     - **Click the route** to add a via point at that spot and pull the road through it. **Click elsewhere** to extend the route to a new finish.
+     - **Drag** any point to move it. **Right-click** a point to remove it. **Undo** reverts any of these.
+     - The side panel lists every point in driving order (S, 1, 2, …, E) with its street name, coordinates and the distance of each leg. Hover a row to highlight its marker, click it to zoom there, and use ↑/↓/× to reorder or delete.
+     - **Avoid motorways** (Mapbox) keeps routes on smaller roads. **Reverse** re-routes in the opposite direction, because one-way streets differ.
+     - The slider (50–1000 m each side) sets how much terrain is kept and is shown as the orange corridor. Ending near the start (closer than 25 m, on a road longer than 300 m) makes a loop.
    - *Area mode:* click polygon corners, then click the first point or double-click to close the shape. Every drivable OSM road inside it is loaded.
 3. **Name it.** The slug becomes the folder id (`content/tracks/<id>`).
 4. **Options:** buildings, trees, satellite ground texture, guardrails/walls.
@@ -131,6 +136,7 @@ frontend/src/
 - **Mapbox endpoints:** satellite imagery comes from the Mapbox **Static Tiles API** (`/styles/v1/mapbox/satellite-v9/tiles/512/...`). Newer accounts get HTTP 429 from the legacy v4 Raster Tiles API (`/v4/mapbox.satellite`), so TrackForge no longer uses it. If Mapbox refuses tiles anyway, the map falls back (satellite → streets → OSM) and builds use a procedural grass texture, with a warning.
 - **Bridges and tunnels:** tunnels are skipped in area mode. Bridges follow the smoothed terrain rather than spanning valleys.
 - **Junctions:** heights are pinned and covered by flat pads (about 2 cm above the ribbons). Complex interchanges can look rough.
+- **Out-and-back routes:** if a via point sits on a dead-end side road, the route drives in and back out along the same road. The build then contains two overlapping ribbons there. Move the point onto the through road instead.
 - **No pit lane:** pit boxes share the start-grid positions on the road.
 - **AI:** `fast_lane.ai` is generated from the main centerline with a curvature-based speed profile and no spatial grid; AC builds the grid itself. Treat AI quality as experimental, especially on point-to-point roads.
 - **Grass FX:** the CSP config enables grass FX on the terrain materials with roads as occluders. With satellite imagery, grass may also appear on fields, rooftops and so on visible in the imagery.

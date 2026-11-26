@@ -160,7 +160,11 @@ class Builder:
         bb_ll = self.proj.inv_pts(np.asarray(domain.buffer(60).exterior.coords))
         bbox = (bb_ll[:, 0].min(), bb_ll[:, 1].min(), bb_ll[:, 0].max(), bb_ll[:, 1].max())
         self.p("osm", 0.2, "Downloading road network")
-        ways = [] if self.offline else roads_in_bbox(bbox, max_tiles=400)
+        # only download road tiles the corridor actually touches (long diagonal routes)
+        dom_ll_poly = Polygon(self.proj.inv_pts(np.asarray(domain.buffer(80).exterior.coords)))
+        dom_ll_prep = prep(dom_ll_poly)
+        ways = [] if self.offline else roads_in_bbox(
+            bbox, max_tiles=400, tile_filter=lambda w, s, e, n: dom_ll_prep.intersects(box(w, s, e, n)))
         feats = None
         if (opt.buildings or opt.trees) and not self.offline:
             self.p("osm", 0.6, "Downloading buildings and vegetation")
