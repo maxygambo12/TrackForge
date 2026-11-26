@@ -61,9 +61,19 @@ def encode_bc1(rgb: np.ndarray) -> bytes:
         r1 = min(by, r0 + strip)
         blk = rgb[r0 * 4:r1 * 4].reshape(r1 - r0, 4, bx, 4, 3).transpose(0, 2, 1, 3, 4)
         blk = blk.reshape(-1, 16, 3).astype(np.float32)
-        mn, mx = blk.min(1), blk.max(1)
-        inset = (mx - mn) / 16.0
-        mx, mn = mx - inset, mn + inset
+        # endpoints along each block's principal colour axis (power iteration on the covariance)
+        mean = blk.mean(1)
+        cen = blk - mean[:, None, :]
+        cov = np.einsum("nki,nkj->nij", cen, cen)
+        v = np.ones((len(blk), 3), np.float32)
+        for _ in range(6):
+            v = np.einsum("nij,nj->ni", cov, v)
+            v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-6)
+        proj = np.einsum("nki,ni->nk", cen, v)
+        lo, hi = proj.min(1), proj.max(1)
+        inset = (hi - lo) / 16.0
+        mx = mean + v * (hi - inset)[:, None]
+        mn = mean + v * (lo + inset)[:, None]
         c0, c1 = _to565(mx), _to565(mn)
         swap = c0 < c1
         c0, c1 = np.where(swap, c1, c0), np.where(swap, c0, c1)

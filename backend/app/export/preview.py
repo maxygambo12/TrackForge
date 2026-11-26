@@ -41,7 +41,7 @@ def write_glb(scene: Scene, path: Path, skip_groups: tuple = ()) -> int:
             roughnessFactor=1.0,
             alphaMode="MASK" if mat.alpha_tested else "OPAQUE",
             alphaCutoff=0.5 if mat.alpha_tested else None,
-            doubleSided=mat.alpha_tested,
+            doubleSided=False,  # cards already carry both windings
         )
         tm = trimesh.Trimesh(P, I, vertex_normals=N, process=False,
                              visual=trimesh.visual.TextureVisuals(uv=UV, material=material))

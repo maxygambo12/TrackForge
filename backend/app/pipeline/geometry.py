@@ -6,7 +6,7 @@ import math
 import numpy as np
 import shapely
 from scipy.spatial import Delaunay, cKDTree
-from shapely.geometry import Point, Polygon
+from shapely.geometry import Polygon
 from shapely.geometry.polygon import orient
 
 from .meshutil import MeshBuilder, fix_folds, strip_indices, tangents
@@ -392,6 +392,3 @@ def build_trees(P: np.ndarray, model: TerrainModel, mb: MeshBuilder, seed: int =
     nrm = np.tile([0, 0, 1.0], (len(pos), 1))  # soft "up" normals light cards evenly
     mb.add(pos, uv, tris, nrm)
 
-
-def point_in_domain(domain, x, y) -> bool:
-    return domain.contains(Point(x, y))

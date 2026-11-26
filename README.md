@@ -1,116 +1,147 @@
 # TrackForge
 
-TrackForge is a local web app that turns real-world map data (OpenStreetMap roads and open elevation data) into a drivable **Assetto Corsa** track mod.
-
-> **Status: Phase 1 of 5 is done.** The UI shell, map, search, road and area drawing with snapping to OSM roads, and the corridor preview all work. Mesh generation, KN5 export and packaging come in later phases (see the roadmap).
+TrackForge is a local web app that turns real-world map data (OpenStreetMap roads plus open elevation data) into a drivable **Assetto Corsa** track mod. You draw a road or an area on a satellite map, give it a name, and click **Build it**. TrackForge fetches the data, builds terrain and road meshes, writes a `.kn5`, packages a complete `content/tracks/<id>` folder, and can install it into your Assetto Corsa folder with one click.
 
 ## Requirements
 
 - Windows 10/11
 - Python 3.11 or newer (tested on 3.14)
 - Node.js 20 or newer (tested on 24)
-- Assetto Corsa with [Content Manager](https://acstuff.club/app/) and **Custom Shaders Patch (CSP)** for testing tracks
+- Assetto Corsa, plus [Content Manager](https://acstuff.club/app/) and **Custom Shaders Patch (CSP)** to drive the tracks
+- Optional: a free [Mapbox](https://account.mapbox.com/) public token (`pk.*`) for satellite imagery
 
 ## Setup and run
 
 ```powershell
-git clone <this repo> TrackForge
 cd TrackForge
 .\start.bat          # or: powershell -ExecutionPolicy Bypass -File .\start.ps1
 ```
 
-On the first run, `start.ps1`:
-1. copies `.env.example` to `.env`
-2. creates `backend\.venv` (it prefers the `py -3.11` launcher if that version is installed) and installs `requirements.txt`
-3. runs `npm install` in `frontend\`
+`start.ps1` does the setup on first run:
+1. Copies `.env.example` to `.env`.
+2. Creates `backend\.venv` (it prefers `py -3.11` when that version is installed) and installs `backend\requirements.txt`.
+3. Runs `npm install` in `frontend\`.
 
-It then starts both servers:
+It then starts both servers and opens the browser:
 
 | Service | URL |
 |---|---|
-| UI (Vite + React) | http://localhost:5173 |
-| API (FastAPI) | http://127.0.0.1:8000 (docs at `/docs`) |
+| UI (React + Vite) | http://localhost:5173 |
+| API (FastAPI) | http://127.0.0.1:8000 (interactive docs at `/docs`) |
 
 Press **Ctrl+C** to stop both.
 
-### Running the servers by hand
+You can also start the servers by hand:
 
 ```powershell
-# API
-cd backend; .\.venv\Scripts\python -m uvicorn app.main:app --reload --port 8000
-# UI (in a second terminal)
-cd frontend; npm run dev
+cd backend;  .\.venv\Scripts\python -m uvicorn app.main:app --reload --port 8000
+cd frontend; npm run dev        # second terminal
 ```
 
 ### Configuration (`.env` at the repo root)
 
 | Key | Default | Purpose |
 |---|---|---|
-| `MAPBOX_TOKEN` | *(empty)* | Public `pk.*` token for satellite/streets basemaps and the ground texture. Mapbox has a free tier. Without a token the map falls back to OSM raster tiles and the Satellite toggle is disabled. |
-| `AC_INSTALL_PATH` | `C:\Program Files (x86)\Steam\steamapps\common\assettocorsa` | Where "Install to Assetto Corsa" copies tracks |
+| `MAPBOX_TOKEN` | *(empty)* | Public token for the satellite/streets basemap and the satellite ground texture. Without it, or if Mapbox refuses tiles, the map uses OSM tiles and terrain gets a procedural grass texture. |
+| `AC_INSTALL_PATH` | `C:\Program Files (x86)\Steam\steamapps\common\assettocorsa` | Target folder for **Install to Assetto Corsa** |
 | `OVERPASS_URL` | `https://overpass-api.de/api/interpreter` | Overpass mirror |
 | `TRACKFORGE_DATA_DIR` | `.\data` | Caches and build output |
 
-The Mapbox token is exposed to the browser on purpose. Mapbox `pk.*` tokens are designed for client-side use; you can restrict yours to `http://localhost:5173` in the Mapbox console.
-
-### Tests
-
-```powershell
-cd backend; .\.venv\Scripts\python -m pytest
-cd frontend; npm run typecheck
-```
+Restart `start.bat` after editing `.env`; Vite reads it only at startup. The Mapbox token reaches the browser by design: `pk.*` tokens are meant for client use, and you can restrict yours to `http://localhost:5173` in the Mapbox console.
 
 ## Using it
 
-1. Search for a place, a road, or coordinates (`43.7384, 7.4246`).
-2. **Road mode:** click along a road. Each click snaps to the nearest OSM centerline within 150 m, and consecutive points are joined along the road network using Dijkstra on the OSM graph. Points with no road nearby are joined with a straight line. The start marker is green and the finish marker is red. **Reverse** flips the driving direction. The width slider (50–1000 m each side) sets the terrain corridor, shown in translucent orange.
-3. **Area mode:** click polygon corners, then click the first point or double-click to close the shape. Every drivable OSM road inside it is loaded and drawn.
-4. Name the track (the slugified name becomes the folder id), pick options, and click **Build it** (available from Phase 3/4 onward).
+1. **Find a place.** Search a town or road name (Nominatim), or paste `lat, lon`.
+2. **Draw it.**
+   - *Road mode:* click along a road. Each click snaps to the nearest OSM centerline within 150 m, and consecutive points are routed along the road network with Dijkstra. Green marks the start and red the finish. **Reverse** flips the driving direction. The slider (50–1000 m each side) sets how much terrain is kept and is shown as the orange corridor. Ending near the start point (closer than 25 m, on a road longer than 300 m) makes a loop.
+   - *Area mode:* click polygon corners, then click the first point or double-click to close the shape. Every drivable OSM road inside it is loaded.
+3. **Name it.** The slug becomes the folder id (`content/tracks/<id>`).
+4. **Options:** buildings, trees, satellite ground texture, guardrails/walls.
+5. **Preview** builds the meshes and opens a three.js 3D viewer. **Build it** runs the whole pipeline, with live progress streamed over SSE, then offers **Install to Assetto Corsa**, **Download .zip** and **3D preview**.
+6. **My maps** lists every build with its status. Each entry has buttons for 3D preview, open folder, zip, rebuild, install/reinstall and delete (delete can also uninstall).
 
-## Architecture
-
-```
-frontend/  React + Vite + TS + MapLibre GL JS + zustand + turf (corridor buffer and area math)
-backend/   FastAPI
-  app/services/overpass.py   Overpass fetch, disk-cached per 0.02° tile (data/cache/overpass)
-  app/services/routing.py    nearest-segment snapping + Dijkstra between waypoints
-  app/services/geocode.py    Nominatim proxy (sets a proper User-Agent, throttled to 1 req/s)
-```
-
-The browser never calls OSM services directly. The backend proxies Nominatim and Overpass so it can send a proper User-Agent, throttle requests, and cache results, as both services' usage policies require.
-
-### Mesh export choice: custom Python KN5 writer
-
-TrackForge writes `.kn5` files **directly from Python** rather than driving Blender headless. Reasons:
-- **No extra install.** Blender (about 1 GB) plus a third-party exporter add-on would be a hard dependency on every user's machine. A pure-Python writer needs only numpy.
-- **Speed and reliability.** There's no 5–15 s Blender start-up per build and no add-on version drift across Blender releases.
-- **Control.** We already have the meshes as numpy arrays, and the KN5 format (header, textures, materials, node tree with 16-bit-indexed meshes) is small and well documented by the modding community.
-
-The exporter sits behind a `MeshExporter` interface (added in Phase 3), so a Blender-based exporter can be swapped in later without touching the pipeline.
-
-## Roadmap
-
-1. ✅ Scaffold, UI shell, search, drawing tools, snapping, corridor preview
-2. OSM and elevation fetch (AWS Terrain Tiles), terrain/road mesh generation, three.js preview
-3. KN5 writer and track folder packaging, validated with a flat 500 m test straight
-4. Full pipeline (buildings, trees, walls), progress streaming, My maps, Install button
-5. Polish: caching, error handling, unit tests (projection, road sweep, mesh splitting, KN5 writer)
+Deep links: `http://localhost:5173/#maps` opens My maps, and `#preview=<track_id>` opens a build's 3D view.
 
 ## Testing in Content Manager
 
-*(Filled in during Phase 3, once tracks are generated.)*
+1. Build a track and click **Install to Assetto Corsa**, or download the `.zip` and drop it onto Content Manager.
+2. In Content Manager, go to **Drive → Practice** (or **Hotlap**), pick the track (search for its name or `trackforge`) and any car, then click **Go**.
+   - Point-to-point roads use AB timing (`AC_AB_START/FINISH`). Loops use a normal timing line (`AC_TIME_0`). Hotlap mode spawns you before the start line.
+3. If the track fails to load, open **Content Manager → About → Logs**, or `Documents\Assetto Corsa\logs\log.txt`, and search for the track id.
 
-## Known limitations (so far)
+**Validation track:** `python -m app.tools.make_test_track --install` (run from `backend\` with the venv) builds and installs `trackforge_test_straight`, a flat 500 m straight with walls and no downloads. Use it to confirm KN5 loading on your machine. It was already installed during development.
 
-- Road snapping ignores one-way restrictions on purpose (you can drive a track either way).
-- The public Overpass server rate-limits heavy use. Requests retry with backoff, and tiles are cached on disk, so revisiting an area is instant.
-- Area mode is capped at 64 cache tiles (about 12 × 12 km).
+## Pipeline
+
+| Step | What happens |
+|---|---|
+| Fetching OSM | Overpass: drivable `highway=*` ways (cached on disk per 0.02° tile), plus buildings and vegetation for the selection |
+| Elevation | AWS Terrain Tiles (Terrarium PNG, zoom 15→12 depending on size), stitched and bilinearly sampled, cached on disk |
+| Centerlines | Projected to a local transverse-Mercator frame centred on the selection. Resampled every 2 m and smoothed. Widths come from OSM `width`/`lanes` tags (3.5 m per lane, 5–24 m total). Elevation is smoothed with a moving average and grade-limited to 16%. Area mode pins heights at junctions. |
+| Terrain | Delaunay mesh: about 2.5 m spacing in the road band and 6–20 m far away, plus crisp edge lines. Clipped to the corridor or area. Terrain sits 0.4 m below the road, meets the shoulder edge, then blends back to natural ground over 20 m (cuts and embankments, no bumps or gaps). UVs map to the satellite mosaic, split into ≤ 8192 px textures when larger. |
+| Roads | Ribbon sweep with fold fixing on tight curves, 1.5 m shoulders, optional 0.8 m guardrail walls (with gaps at junctions), junction pads |
+| Objects | Buildings: OSM footprints extruded to `height`, `building:levels` × 3.2 m, or 8 m by default. Trees: crossed alpha-tested cards scattered over forests, parks and `natural=tree` nodes. |
+| KN5 | Pure-Python writer. Meshes are split to ≤ 65,000 vertices, textures are embedded as DDS (DXT1 or BGRA, full mip chains), shader `ksPerPixel` / `ksPerPixelAT` |
+| Packaging | `<id>.kn5` (+ `<id>_objects.kn5` and `models.ini` when there are objects), `data/surfaces.ini`, `data/cameras.ini`, `data/map.ini`, `map.png`, `ui/ui_track.json`, `ui/preview.png`, `ui/outline.png`, `ai/fast_lane.ai`, `extension/ext_config.ini` |
+
+### Assetto Corsa conventions
+
+TrackForge follows these conventions, verified against Kunos tracks with the bundled KN5 reader:
+- **Axes:** X = east, Y = up, Z = **south** (a pure rotation from east-north-up, so winding is preserved). Official clockwise circuits produce a clockwise AI line in (X, −Z).
+- **Winding:** each triangle's edge cross product points along its vertex normal.
+- **Physics surfaces:** `1ROAD_*` (lanes, shoulders, junctions), `1GRASS_*` (terrain), `1WALL_*` (guardrails, building walls). Visual-only meshes such as roofs and trees have no prefix. `surfaces.ini` defines ROAD, GRASS, KERB and WALL.
+- **Dummies:** `AC_START_n`, `AC_PIT_n` and `AC_HOTLAP_START_0`, placed 1 m above the surface, with local +Z along the road direction. Point-to-point roads get `AC_AB_START_L/R` and `AC_AB_FINISH_L/R`; loops get `AC_TIME_0_L/R`.
+
+### Mesh export choice: custom Python KN5 writer
+
+TrackForge writes `.kn5` files directly from Python (`backend/app/export/kn5_writer.py`) instead of driving Blender headless:
+- **No heavy dependency.** Blender (about 1 GB) plus a third-party add-on would be required on every machine. The writer needs only numpy.
+- **Fast and deterministic.** There's no Blender start-up per build and no add-on version drift. A typical 4 km road builds in seconds once data is cached.
+- **Testable.** `kn5_reader.py` reads the files back, so tests check structure, winding, vertex limits and dummies.
+
+The pipeline only talks to the `MeshExporter` protocol in `backend/app/export/exporter.py`. A Blender exporter (dump the `Scene` to FBX, then `blender --background --python export.py`) can be added in `get_exporter()` without touching anything else.
+
+## Development
+
+```powershell
+cd backend;  .\.venv\Scripts\python -m pytest     # 35 tests, no network needed
+cd frontend; npm run typecheck; npm run build
+```
+
+Tests cover projection, road sweep (winding, widths, folds, loops, walls, terrain blending), mesh splitting, the KN5 writer (round trip, splitting, groups, dummies), the DDS encoder, the AI file, and API validation, including an offline end-to-end build through the job queue.
+
+Layout:
+
+```
+backend/app/
+  main.py                 FastAPI routes (REST + SSE)
+  geo/projection.py       local TM frame, ENU<->AC, slippy-tile math
+  services/               overpass, osm_features, elevation, imagery, tiles, geocode, routing, jobs, installer
+  pipeline/               network (centerlines), geometry (meshes), build (orchestrator), package (AC files), textures
+  export/                 kn5_writer, kn5_reader, dds, exporter (interface), preview (GLB)
+  tools/make_test_track.py
+frontend/src/
+  components/             MapView, MapControls, SidePanel, BuildModal, Preview3D, MyMaps, ...
+  lib/                    store (drawing state), builds (jobs/SSE), api, geo
+```
+
+## Known limitations
+
+- **Mapbox 429:** a token can be valid but still have raster tiles refused with HTTP 429 (for example, an account that isn't fully set up for the Raster Tiles API). TrackForge then falls back to OSM tiles on the map and a procedural grass texture on the terrain, and says so in the UI and build log. Check your account status in the Mapbox console if this happens.
+- **Bridges and tunnels:** tunnels are skipped in area mode. Bridges follow the smoothed terrain rather than spanning valleys.
+- **Junctions:** heights are pinned and covered by flat pads (about 2 cm above the ribbons). Complex interchanges can look rough.
+- **No pit lane:** pit boxes share the start-grid positions on the road.
+- **AI:** `fast_lane.ai` is generated from the main centerline with a curvature-based speed profile and no spatial grid; AC builds the grid itself. Treat AI quality as experimental, especially on point-to-point roads.
+- **Grass FX:** the CSP config enables grass FX on the terrain materials with roads as occluders. With satellite imagery, grass may also appear on fields, rooftops and so on visible in the imagery.
+- **Elevation resolution:** AWS Terrain Tiles are roughly 5–30 m per pixel depending on region, so small features are smoothed away.
+- **Size limits:** selections up to 150 km². Very large areas mean large KN5s and long builds.
+- **Playtesting:** generated tracks were validated structurally (KN5 read-back against Kunos conventions), not by driving every build in-game. Report anything odd from the AC log.
 
 ## Data attribution
 
-- **Road, building and land-use data** © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, licensed under the **ODbL**. Generated tracks contain derived data and must keep this attribution.
-- **Geocoding:** [Nominatim](https://nominatim.org/) / OpenStreetMap.
-- **Basemap and satellite imagery:** © [Mapbox](https://www.mapbox.com/about/maps/), © Maxar (when a token is set); otherwise OSM standard tiles.
-- **Elevation:** [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) (Terrarium encoding; sources include SRTM, USGS 3DEP, GMTED, ETOPO1 and others; see the dataset's attribution list).
+- **Roads, buildings, land use:** © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, available under the **Open Database License (ODbL)**. Generated tracks contain derived data. Keep this attribution when sharing them.
+- **Geocoding:** [Nominatim](https://nominatim.org/) / OpenStreetMap (usage policy: at most 1 request per second, which TrackForge enforces).
+- **Basemap and satellite imagery:** © [Mapbox](https://www.mapbox.com/about/maps/), © Maxar, when a token is configured; otherwise standard OSM tiles.
+- **Elevation:** [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) (Terrarium encoding). Sources include SRTM, USGS 3DEP/NED, GMTED2010, ETOPO1 and others; see the dataset's [attribution](https://github.com/tilezen/joerd/blob/master/docs/attribution.md).
 
-TrackForge is not affiliated with Kunos Simulazioni, Assetto Corsa, BeamNG, or any track-generation service.
+TrackForge is an independent project and is not affiliated with Kunos Simulazioni, Assetto Corsa, BeamNG, Mapbox or any track-generation service. All textures are procedurally generated.

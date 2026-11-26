@@ -14,6 +14,7 @@ import shapely
 from PIL import Image, ImageDraw
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
+from shapely.prepared import prep
 
 from ..export.dds import dds_bgra, dds_dxt1
 from ..export.exporter import get_exporter
@@ -251,15 +252,15 @@ class Builder:
             self.p("roads", 0.6, "Adding walls")
             self.material("wall_guardrail", "guardrail.dds", TX.guardrail(), ksAmbient=0.4, ksDiffuse=0.5, ksSpecular=0.2, ksSpecularEXP=20)
             w_mb = MeshBuilder()
-            others = []
-            for ln in net.lines:
-                others.append((ln, LineString(np.vstack([ln.xy, ln.xy[:1]]) if ln.closed else ln.xy)))
-            for i, (ln, _) in enumerate(others):
-                rest = [g.buffer(float(o.hw.max()) + G.SHOULDER + 4.0) for j, (o, g) in enumerate(others) if j != i]
-                gap = unary_union(rest) if rest else None
-                if net.junctions:
-                    jgap = unary_union([Point(xy).buffer(r + 6) for xy, _, r in net.junctions])
-                    gap = jgap if gap is None else gap.union(jgap)
+            # walls get gaps wherever another road (or a junction) is close by
+            bands = [LineString(np.vstack([ln.xy, ln.xy[:1]]) if ln.closed else ln.xy)
+                     .buffer(float(ln.hw.max()) + G.SHOULDER + 4.0) for ln in net.lines]
+            tree = shapely.STRtree(bands)
+            jgap = unary_union([Point(xy).buffer(r + 6) for xy, _, r in net.junctions]) if net.junctions else None
+            for i, ln in enumerate(net.lines):
+                near = [bands[j] for j in tree.query(bands[i]) if j != i]
+                parts = near + ([jgap] if jgap is not None else [])
+                gap = unary_union(parts) if parts else None
                 skip = (lambda pts, gap=gap: shapely.contains_xy(gap, pts[:, 0], pts[:, 1])) if gap is not None else None
                 G.build_walls(ln, w_mb, skip)
             pos, uv, nrm, idx = w_mb.arrays()
@@ -346,6 +347,7 @@ class Builder:
             self.material("bldg_facade", "facade.dds", TX.facade(), ksAmbient=0.45, ksDiffuse=0.5)
             self.material("bldg_roof", "roof.dds", TX.roof(), ksAmbient=0.45, ksDiffuse=0.5)
             centre_line = LineString(net.main.xy)
+            band_p, dom_p = prep(band), prep(domain)
             cand = []
             for b in feats.buildings:
                 poly = Polygon(self.proj.fwd_pts(np.asarray(b.polygon.exterior.coords)))
@@ -353,7 +355,7 @@ class Builder:
                     poly = poly.buffer(0)
                 if poly.is_empty or not isinstance(poly, Polygon):
                     continue
-                if not domain.contains(poly.centroid) or poly.intersects(band):
+                if not dom_p.contains(poly.centroid) or band_p.intersects(poly):
                     continue
                 h = b.height or (b.levels * 3.2 if b.levels else 8.0)
                 cand.append((centre_line.distance(poly.centroid), poly, float(np.clip(h, 3, 250))))
@@ -471,9 +473,6 @@ class Builder:
         xy, h = ln.xy, ln.h + ln.lift
         pts = enu_to_ac(np.column_stack([xy, h])) - np.array([0, self.base, 0])
         side = ln.hw + G.SHOULDER * 0.5
-        if not ln.closed:
-            # drive from the start gate area to the finish
-            pass
         PK.write_fast_lane(track_dir / "ai" / "fast_lane.ai", pts, side, side, ln.closed)
 
         self.p("package", 0.25, "Data files")

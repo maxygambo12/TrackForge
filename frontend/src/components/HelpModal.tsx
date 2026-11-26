@@ -17,7 +17,7 @@ export default function HelpModal() {
           <li><strong>Build it.</strong> TrackForge fetches roads and elevation, builds the terrain and road meshes, writes a KN5, and packages an Assetto Corsa track folder you can install with one click.</li>
         </ol>
         <p className="hint">
-          Data © OpenStreetMap contributors (ODbL). Elevation: AWS Terrain Tiles (Mapzen/Tilezen sources). Imagery © Mapbox
+          Data © OpenStreetMap contributors (ODbL). Elevation: AWS Terrain Tiles (Tilezen sources). Imagery © Mapbox, © Maxar
           when a token is configured.
         </p>
       </div>

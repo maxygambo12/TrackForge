@@ -146,7 +146,11 @@ export default function Preview3D() {
       </div>
       <div className="viewer-canvas" ref={el}>
         <canvas ref={canvasRef} />
-        {status && <div className="viewer-status"><span className="spinner inline" /> {status}</div>}
+        {status && (
+          <div className="viewer-status">
+            {status.startsWith("Loading") && <span className="spinner inline" />} {status}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
-from shapely.geometry import LineString, MultiLineString, Polygon
+from shapely.geometry import LineString, Polygon
 from shapely.prepared import prep
 
 from ..geo.projection import LocalProjection
@@ -336,5 +336,3 @@ def as_shapely(net: Network, extra: float = 0.0):
         geoms.append(LineString(coords).buffer(float(np.max(ln.hw)) + extra, cap_style="flat" if not ln.closed else "round"))
     return unary_union(geoms)
 
-
-__all__ = ["RoadLine", "Network", "road_mode", "area_mode", "road_samples", "as_shapely", "MultiLineString"]
