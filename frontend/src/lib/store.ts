@@ -11,6 +11,7 @@ export interface Options {
   trees: boolean;
   satellite: boolean;
   walls: boolean;
+  side_roads: boolean;
 }
 
 interface State {
@@ -67,6 +68,22 @@ interface State {
 
   addAreaPoint: (p: LonLat) => void;
   closeArea: () => void;
+}
+
+/** Index to insert p at (1..n-1) that minimises the added straight-line detour. */
+export function bestLeg(w: LonLat[], p: LonLat): number {
+  const k = Math.cos((p[1] * Math.PI) / 180);
+  const d = (a: LonLat, b: LonLat) => Math.hypot((a[0] - b[0]) * k, a[1] - b[1]);
+  let best = 1;
+  let bestCost = Infinity;
+  for (let i = 1; i < w.length; i++) {
+    const cost = d(w[i - 1], p) + d(p, w[i]) - d(w[i - 1], w[i]);
+    if (cost < bestCost) {
+      bestCost = cost;
+      best = i;
+    }
+  }
+  return best;
 }
 
 let snapSeq = 0;
@@ -140,7 +157,7 @@ export const useStore = create<State>((set, get) => {
     areaRoads: null,
     areaLoading: false,
     name: "",
-    options: { buildings: true, trees: true, satellite: true, walls: false },
+    options: { buildings: true, trees: true, satellite: true, walls: false, side_roads: true },
     toast: null,
 
     setTab: (tab) => set({ tab }),
@@ -158,7 +175,17 @@ export const useStore = create<State>((set, get) => {
       toastTimer = setTimeout(() => set({ toast: null }), 5000);
     },
 
-    addWaypoint: (p) => commit([...get().waypoints, p]),
+    addWaypoint: (p) => {
+      const w = get().waypoints;
+      if (w.length < 2) {
+        commit([...w, p]); // first click = start, second = finish
+        return;
+      }
+      // Start and finish are set: new points become stops between them, on the leg
+      // where they add the least detour (so the finish stays the finish).
+      const i = bestLeg(w, p);
+      commit([...w.slice(0, i), p, ...w.slice(i)]);
+    },
     insertWaypoint: (i, p) => {
       const w = [...get().waypoints];
       w.splice(i, 0, p);

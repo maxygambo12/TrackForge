@@ -6,7 +6,8 @@ import { useBuild } from "../lib/builds";
 import WaypointList from "./WaypointList";
 
 const OPTION_LABELS: { key: keyof Options; label: string; hint: string }[] = [
-  { key: "buildings", label: "Buildings", hint: "OSM footprints, extruded" },
+  { key: "side_roads", label: "All roads in the corridor", hint: "Side streets inside the width, joined to your road" },
+  { key: "buildings", label: "Buildings", hint: "Real footprints, heights and roof shapes" },
   { key: "trees", label: "Trees", hint: "Scattered over forest and parks" },
   { key: "satellite", label: "Satellite ground texture", hint: "Draped over the terrain" },
   { key: "walls", label: "Guardrails / walls", hint: "Along the road edges" },
@@ -48,7 +49,7 @@ export default function SidePanel() {
       ? "Click the map to set a start point, then click again for the finish. The route follows streets automatically."
       : s.waypoints.length === 1
         ? "Now click where the road should end."
-        : "Click the route to add a via point, drag points to adjust, right-click a point to remove it."
+        : "Click to add a stop between start and finish (or click right on the route). Drag points to adjust, right-click to remove. Drag E to move the finish."
     : s.areaClosed
       ? s.areaLoading
         ? "Loading roads inside the area…"

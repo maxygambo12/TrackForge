@@ -22,8 +22,14 @@ TREE_LEISURE = {"park", "garden", "nature_reserve"}
 @dataclass
 class Building:
     polygon: Polygon  # lon/lat
-    height: float | None
+    height: float | None  # total height incl. roof (OSM "height")
     levels: float | None
+    min_height: float = 0.0  # bottom of this part above ground (bridges, overhangs, towers)
+    kind: str = "yes"  # building=* or building:part=* value
+    roof_shape: str | None = None
+    roof_height: float | None = None
+    roof_levels: float | None = None
+    is_part: bool = False
 
 
 @dataclass
@@ -46,12 +52,13 @@ def _num(v) -> float | None:
 def _query(bbox) -> dict:
     w, s, e, n = (round(v, 4) for v in bbox)
     key = hashlib.sha1(f"{w},{s},{e},{n}".encode()).hexdigest()[:16]
-    path = CACHE / f"feat_{key}.json"
+    path = CACHE / f"feat2_{key}.json"  # v2: includes building:part
     if path.exists():
         return json.loads(path.read_text("utf-8"))
     b = f"({s},{w},{n},{e})"
     q = (
-        "[out:json][timeout:120];("
+        "[out:json][timeout:180];("
+        f'way["building:part"]{b};relation["building:part"]["type"="multipolygon"]{b};'
         f'way["building"]{b};relation["building"]["type"="multipolygon"]{b};'
         f'way["landuse"~"^(forest|orchard|vineyard)$"]{b};relation["landuse"="forest"]{b};'
         f'way["natural"~"^(wood|scrub|tree_row)$"]{b};relation["natural"="wood"]{b};'
@@ -113,11 +120,22 @@ def fetch_features(bbox) -> Features:
         polys = [g for p in polys for g in getattr(p, "geoms", [p]) if isinstance(g, Polygon) and not g.is_empty]
         if not polys:
             continue
-        if "building" in tags:
+        is_part = "building:part" in tags and tags.get("building:part") != "no"
+        if "building" in tags or is_part:
+            if tags.get("building") in ("no", "roof") and not is_part:
+                continue
             h = _num(tags.get("height")) or _num(tags.get("building:height"))
             lv = _num(tags.get("building:levels"))
+            mh = _num(tags.get("min_height"))
+            if mh is None and _num(tags.get("building:min_level")) is not None:
+                mh = _num(tags.get("building:min_level")) * 3.0
+            kind = tags.get("building:part") if is_part else tags.get("building", "yes")
             for p in polys:
-                buildings.append(Building(p, h, lv))
+                buildings.append(Building(
+                    p, h, lv, min_height=mh or 0.0, kind=kind or "yes",
+                    roof_shape=tags.get("roof:shape"), roof_height=_num(tags.get("roof:height")),
+                    roof_levels=_num(tags.get("roof:levels")), is_part=is_part,
+                ))
         else:
             d = classify(tags)
             if d:

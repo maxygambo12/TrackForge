@@ -46,15 +46,50 @@ def grass() -> Image.Image:
     return Image.fromarray(np.clip(g, 0, 255).astype(np.uint8), "RGB")
 
 
-def facade(seed: int = 4) -> Image.Image:
-    """256 px = 4 m wide, 256 px = 3 m tall (one storey, one window bay)."""
-    rng = np.random.default_rng(seed)
-    base = rng.choice([(196, 186, 170), (170, 160, 150), (205, 200, 190), (150, 120, 100)])
-    img = _rgb(tuple(int(c) for c in base), _noise(256, 256, seed, (1, 4), (0.6, 0.4)), 30)
+# Facade styles: (wall colour, window colour, frame colour, window box in px on a 256x256 tile,
+# tile size in metres (width, storey height)). One tile = one window bay of one storey.
+FACADES = {
+    "house":      ((214, 200, 178), (58, 66, 78), (240, 238, 232), (78, 70, 178, 190), (4.0, 2.9)),
+    "apartments": ((196, 186, 170), (52, 62, 74), (232, 232, 226), (64, 56, 192, 196), (3.6, 3.0)),
+    "commercial": ((172, 176, 182), (70, 96, 118), (120, 124, 130), (14, 30, 242, 226), (3.5, 3.6)),
+    "industrial": ((168, 162, 150), (88, 96, 104), (130, 130, 128), (40, 40, 216, 92), (6.0, 4.5)),
+    "civic":      ((210, 196, 160), (40, 44, 56), (225, 215, 190), (96, 40, 160, 210), (4.5, 4.5)),
+}
+
+
+def facade(style: str = "apartments", seed: int = 4) -> Image.Image:
+    wall, win, frame, (x0, y0, x1, y1), _ = FACADES.get(style, FACADES["apartments"])
+    img = _rgb(wall, _noise(256, 256, seed, (1, 4, 16), (0.5, 0.3, 0.2)), 26)
     d = ImageDraw.Draw(img)
-    d.rectangle([70, 60, 186, 200], fill=(52, 62, 74))
-    d.rectangle([70, 60, 186, 200], outline=(235, 235, 230), width=6)
-    d.line([128, 60, 128, 200], fill=(235, 235, 230), width=4)
+    if style == "commercial":  # glass curtain wall with mullions
+        d.rectangle([x0, y0, x1, y1], fill=win)
+        for x in range(x0, x1 + 1, 57):
+            d.line([x, y0, x, y1], fill=frame, width=5)
+        d.line([x0, (y0 + y1) // 2, x1, (y0 + y1) // 2], fill=frame, width=3)
+    elif style == "industrial":  # ribbon window + cladding lines
+        for y in range(0, 256, 16):
+            d.line([0, y, 256, y], fill=tuple(max(0, c - 14) for c in wall), width=2)
+        d.rectangle([x0, y0, x1, y1], fill=win, outline=frame, width=4)
+    else:
+        d.rectangle([x0, y0, x1, y1], fill=win)
+        d.rectangle([x0, y0, x1, y1], outline=frame, width=7)
+        d.line([(x0 + x1) // 2, y0, (x0 + x1) // 2, y1], fill=frame, width=4)
+        if style == "civic":
+            d.pieslice([x0, y0 - 40, x1, y0 + 40], 180, 360, fill=win, outline=frame, width=6)
+    return img
+
+
+def facade_scale(style: str) -> tuple[float, float]:
+    return FACADES.get(style, FACADES["apartments"])[4]
+
+
+def roof_tiles() -> Image.Image:
+    """Terracotta tiles; one tile = 4 m x 4 m of roof."""
+    w = h = 256
+    img = _rgb((150, 72, 52), _noise(h, w, 9, (1, 4, 32), (0.4, 0.3, 0.3)), 34)
+    d = ImageDraw.Draw(img)
+    for y in range(0, h, 16):
+        d.line([0, y, w, y], fill=(104, 48, 36), width=3)
     return img
 
 

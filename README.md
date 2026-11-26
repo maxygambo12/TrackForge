@@ -54,14 +54,17 @@ Restart `start.bat` after editing `.env`; Vite reads it only at startup. The Map
 1. **Find a place.** Start typing and suggestions appear as you go. Search is typo-tolerant and accent-insensitive ("col de turni" finds Col de Turini, "nurburgring nordschliefe" finds the Nordschleife) and biased toward the area you're looking at. Circuits are matched explicitly. Use ↑/↓ and Enter to pick a suggestion. Pressing Enter on new text runs a deeper search that also queries Nominatim. Coordinates work in decimal (`43.7384, 7.4246`), DMS (`43°44'18"N 7°25'25"E`) or as Google Maps, OpenStreetMap or Apple Maps links. Recent searches show up when the box is empty.
 2. **Draw it.**
    - *Road mode:* click a **start** point, then a **finish** point. TrackForge finds a street route between them automatically, using Mapbox Directions (with your token), the public OSRM server, or an offline Dijkstra router on OSM data, tried in that order. All of them route on OpenStreetMap roads. Google Directions isn't used: it needs billing, and its terms forbid deriving content from its routes.
-     - **Click the route** to add a via point at that spot and pull the road through it. **Click elsewhere** to extend the route to a new finish.
+     - Once start and finish are set, **every new click becomes a stop between them**, on the leg where it adds the least detour. Clicking right on the route inserts the stop exactly there. Drag **E** to move the finish.
      - **Drag** any point to move it. **Right-click** a point to remove it. **Undo** reverts any of these.
      - The side panel lists every point in driving order (S, 1, 2, …, E) with its street name, coordinates and the distance of each leg. Hover a row to highlight its marker, click it to zoom there, and use ↑/↓/× to reorder or delete.
      - **Avoid motorways** (Mapbox) keeps routes on smaller roads. **Reverse** re-routes in the opposite direction, because one-way streets differ.
      - The slider (50–1000 m each side) sets how much terrain is kept and is shown as the orange corridor. Ending near the start (closer than 25 m, on a road longer than 300 m) makes a loop.
    - *Area mode:* click polygon corners, then click the first point or double-click to close the shape. Every drivable OSM road inside it is loaded.
 3. **Name it.** The slug becomes the folder id (`content/tracks/<id>`).
-4. **Options:** buildings, trees, satellite ground texture, guardrails/walls.
+4. **Options:**
+   - **All roads in the corridor** (on by default): every drivable street inside the width slider's corridor is modelled and joined to your road at seamless junctions.
+   - **Buildings:** real OSM footprints and `building:part` sections at their tagged heights (`height`, `building:levels`, `min_height`, `roof:shape`, `roof:height`). Houses get gabled or hipped roofs, and facades match the building type. With satellite imagery, every roof is textured with its actual roof from the photo.
+   - **Trees**, **satellite ground texture** and **guardrails/walls**.
 5. **Preview** builds the meshes and opens a three.js 3D viewer. **Build it** runs the whole pipeline, with live progress streamed over SSE, then offers **Install to Assetto Corsa**, **Download .zip** and **3D preview**.
 6. **My maps** lists every build with its status. Each entry has buttons for 3D preview, open folder, zip, rebuild, install/reinstall and delete (delete can also uninstall).
 
@@ -142,6 +145,9 @@ frontend/src/
 - **Grass FX:** the CSP config enables grass FX on the terrain materials with roads as occluders. With satellite imagery, grass may also appear on fields, rooftops and so on visible in the imagery.
 - **Elevation resolution:** AWS Terrain Tiles are roughly 5–30 m per pixel depending on region, so small features are smoothed away.
 - **Size limits:** selections up to 150 km². Very large areas mean large KN5s and long builds.
+- **Scale is 1:1:** geometry is in metres in a local transverse-Mercator frame with scale factor 1 (route length matches the geodesic distance to 6 decimal places). Use **Driver view** in the 3D preview to judge it from the driver's seat. In Assetto Corsa, a too-wide field of view makes everything look small: set the FOV for your monitor size and distance in Content Manager (Settings → Assetto Corsa → Video, or the in-game FOV app).
+- **Buildings are not photogrammetry:** footprints, heights and roof shapes are real, but facades are procedural. Photorealistic 3D models (for example Google 3D Tiles) can't legally be extracted into a game. Buildings without OSM data are missing.
+- **Side-road junctions:** side roads stop at the edge of the main road's surface and take its height. The ribbons may overlap slightly on the shoulder.
 - **Playtesting:** generated tracks were validated structurally (KN5 read-back against Kunos conventions), not by driving every build in-game. Report anything odd from the AC log.
 
 ## Data attribution

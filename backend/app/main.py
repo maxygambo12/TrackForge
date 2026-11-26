@@ -57,6 +57,7 @@ class OptionsModel(BaseModel):
     trees: bool = True
     satellite: bool = True
     walls: bool = False
+    side_roads: bool = True
 
 
 class BuildModel(BaseModel):
@@ -241,6 +242,15 @@ def api_glb(track_id: str):
     if not p.exists():
         raise HTTPException(404, "No 3D preview yet")
     return FileResponse(p, media_type="model/gltf-binary", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/maps/{track_id}/preview.json")
+def api_preview_meta(track_id: str):
+    _meta_or_404(track_id)
+    p = build_dir(track_id) / "preview.json"
+    if not p.exists():
+        raise HTTPException(404, "No preview metadata")
+    return FileResponse(p, media_type="application/json", headers={"Cache-Control": "no-cache"})
 
 
 @app.post("/api/maps/{track_id}/install")

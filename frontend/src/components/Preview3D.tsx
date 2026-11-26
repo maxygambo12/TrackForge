@@ -13,6 +13,9 @@ export default function Preview3D() {
   const [status, setStatus] = useState<string>("Loading 3D preview…");
   const [wire, setWire] = useState(false);
   const wireRef = useRef<(on: boolean) => void>(() => undefined);
+  const [driver, setDriver] = useState(false);
+  const [hasStart, setHasStart] = useState(false);
+  const viewRef = useRef<(driver: boolean) => void>(() => undefined);
 
   useEffect(() => {
     if (!viewer || !el.current || !canvasRef.current) return;
@@ -49,6 +52,40 @@ export default function Preview3D() {
       });
 
     let disposed = false;
+    // Driver view: eye 1.15 m above the road at the start grid, looking down the road, 1:1 scale.
+    let start: { pos: number[]; fwd: number[] } | null = null;
+    let orbitPose: { pos: THREE.Vector3; target: THREE.Vector3 } | null = null;
+    fetch(`/api/maps/${viewer.trackId}/preview.json?t=${viewer.nonce}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (j?.start && !disposed) {
+          start = j.start;
+          setHasStart(true);
+        }
+      })
+      .catch(() => undefined);
+    viewRef.current = (drv: boolean) => {
+      if (drv && start) {
+        orbitPose = { pos: camera.position.clone(), target: controls.target.clone() };
+        const [x, y, z] = start.pos;
+        const [fx, , fz] = start.fwd;
+        camera.position.set(x, y + 0.15, z); // dummy is 1 m above the road
+        controls.target.set(x + fx * 30, y - 0.5, z + fz * 30);
+        camera.fov = 60;
+        camera.near = 0.05;
+        controls.maxPolarAngle = Math.PI * 0.75;
+        controls.minDistance = 0.01;
+      } else if (orbitPose) {
+        camera.position.copy(orbitPose.pos);
+        controls.target.copy(orbitPose.target);
+        camera.fov = 55;
+        camera.near = 0.5;
+        controls.maxPolarAngle = Math.PI * 0.495;
+      }
+      camera.updateProjectionMatrix();
+      controls.update();
+      renderer.render(scene, camera);
+    };
     new GLTFLoader().load(
       `/api/maps/${viewer.trackId}/preview.glb?t=${viewer.nonce}`,
       (gltf) => {
@@ -137,6 +174,18 @@ export default function Preview3D() {
         <strong>{viewer.name}</strong>
         <span className="hint">Drag to orbit · right-drag to pan · scroll to zoom</span>
         <div className="spacer" />
+        {hasStart && (
+          <button
+            className={`btn ${driver ? "primary" : ""}`}
+            onClick={() => {
+              setDriver(!driver);
+              viewRef.current(!driver);
+            }}
+            title="See the road from the driver's seat (true 1:1 scale)"
+          >
+            {driver ? "Orbit view" : "Driver view"}
+          </button>
+        )}
         <label className="check inline">
           <input type="checkbox" checked={wire} onChange={(e) => { setWire(e.target.checked); wireRef.current(e.target.checked); }} />
           <span className="box"><Icon name="check" size={12} /></span>

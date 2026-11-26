@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 import numpy as np
 import shapely
@@ -277,56 +278,218 @@ def terrain_mesh(domain, pts2d: np.ndarray, model: TerrainModel):
 
 # ------------------------------------------------------------------ buildings
 
-def build_buildings(polys_enu, heights, model: TerrainModel, walls: MeshBuilder, roofs: MeshBuilder):
-    count = 0
-    for poly, H in zip(polys_enu, heights):
-        poly = orient(poly.simplify(0.3), sign=1.0)
-        if poly.is_empty or poly.area < 12 or not isinstance(poly, Polygon):
-            continue
-        ring = np.asarray(poly.exterior.coords)[:-1]
-        if len(ring) < 3:
-            continue
-        g = model.height(ring)
-        base = float(g.min()) - 0.5
-        top = float(g.max()) + H
-        a = ring
-        b = np.roll(ring, -1, axis=0)
-        m = len(ring)
-        el = np.linalg.norm(b - a, axis=1)
-        u0 = np.concatenate([[0], np.cumsum(el)[:-1]]) / 4.0
-        u1 = u0 + el / 4.0
-        pos = np.empty((m, 4, 3))
-        pos[:, 0, :2], pos[:, 1, :2], pos[:, 2, :2], pos[:, 3, :2] = a, b, b, a
-        pos[:, 0, 2] = pos[:, 1, 2] = base
-        pos[:, 2, 2] = pos[:, 3, 2] = top
-        vtop = (top - base) / 3.0
-        uv = np.empty((m, 4, 2))
-        uv[:, 0] = np.column_stack([u0, np.full(m, vtop)])
-        uv[:, 1] = np.column_stack([u1, np.full(m, vtop)])
-        uv[:, 2] = np.column_stack([u1, np.zeros(m)])
-        uv[:, 3] = np.column_stack([u0, np.zeros(m)])
-        d = b - a
-        nrm = np.column_stack([d[:, 1], -d[:, 0], np.zeros(m)])  # outward for CCW ring
-        nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-9)
-        k = np.arange(m) * 4
-        tris = np.vstack([np.column_stack([k, k + 1, k + 2]), np.column_stack([k, k + 2, k + 3])])
-        walls.add(pos.reshape(-1, 3), uv.reshape(-1, 2), tris, np.repeat(nrm, 4, axis=0))
-        # roof
+HOUSE_KINDS = {"house", "detached", "semidetached_house", "terrace", "bungalow", "farm", "cabin", "hut",
+               "garage", "garages", "shed", "carport", "static_caravan", "villa", "allotment_house"}
+APT_KINDS = {"apartments", "dormitory", "hotel", "residential", "flats"}
+COMMERCIAL_KINDS = {"commercial", "retail", "office", "supermarket", "mall", "shop", "kiosk", "bank"}
+INDUSTRIAL_KINDS = {"industrial", "warehouse", "factory", "manufacture", "hangar", "storage_tank", "service",
+                    "barn", "farm_auxiliary", "greenhouse", "transformer_tower", "parking"}
+CIVIC_KINDS = {"church", "cathedral", "chapel", "mosque", "temple", "synagogue", "civic", "public", "government",
+               "school", "university", "college", "hospital", "townhall", "train_station", "museum", "kindergarten",
+               "fire_station", "stadium", "sports_hall", "religious"}
+
+
+@dataclass
+class BuildingSpec:
+    poly: Polygon  # ENU footprint
+    style: str  # facade style (textures.FACADES key)
+    wall_height: float  # ground -> eaves (m)
+    roof_shape: str  # flat | gabled | hipped | pyramidal
+    roof_height: float
+    min_height: float = 0.0
+
+
+def plan_building(poly: Polygon, kind: str, height, levels, min_height=0.0, roof_shape=None,
+                  roof_height=None, roof_levels=None) -> BuildingSpec:
+    """Turn OSM tags into dimensions, using realistic defaults where tags are missing."""
+    kind = (kind or "yes").lower()
+    area = poly.area
+    if kind in HOUSE_KINDS:
+        style = "house"
+    elif kind in APT_KINDS:
+        style = "apartments" if area > 150 or (levels or 0) > 2 else "house"
+    elif kind in COMMERCIAL_KINDS:
+        style = "commercial"
+    elif kind in INDUSTRIAL_KINDS:
+        style = "industrial"
+    elif kind in CIVIC_KINDS:
+        style = "civic"
+    else:  # building=yes: guess from size / levels
+        style = "house" if area < 160 and (levels or 0) <= 3 and (height or 0) < 12 else "apartments"
+        if area > 2500 and (levels or 1) <= 2:
+            style = "industrial"
+
+    shape = (roof_shape or "").lower()
+    if shape in ("hipped", "half-hipped", "side_hipped"):
+        shape = "hipped"
+    elif shape in ("pyramidal", "dome", "onion", "cone"):
+        shape = "pyramidal"
+    elif shape in ("gabled", "skillion", "gambrel", "mansard", "round", "saltbox", "crosspitched"):
+        shape = "gabled"
+    elif shape == "flat":
+        shape = "flat"
+    else:  # untagged: houses get pitched roofs, everything else flat
+        shape = "gabled" if style == "house" and area < 400 else "flat"
+
+    # roof height
+    if roof_height:
+        rh = float(roof_height)
+    elif roof_levels:
+        rh = float(roof_levels) * 2.5
+    elif shape != "flat":
         try:
-            tri_geoms = shapely.constrained_delaunay_triangles(poly)
-            tl = [np.asarray(g.exterior.coords)[:3] for g in tri_geoms.geoms]
+            rect = poly.minimum_rotated_rectangle
+            c = np.asarray(rect.exterior.coords)[:4]
+            short = min(np.linalg.norm(c[1] - c[0]), np.linalg.norm(c[2] - c[1]))
+        except Exception:
+            short = 8.0
+        rh = float(min(math.tan(math.radians(32)) * short / 2, 6.0))
+    else:
+        rh = 0.0
+
+    # total height
+    storey = 3.0 if style != "commercial" else 3.6
+    if height:
+        total = float(height)
+    elif levels:
+        total = float(levels) * storey + 0.6 + rh
+    else:
+        total = {"house": 6.0 + rh, "apartments": 13.0, "commercial": 8.0, "industrial": 8.0,
+                 "civic": 12.0}[style]
+        if kind in ("garage", "garages", "shed", "carport"):
+            total = 2.8 + rh * 0.5
+            rh *= 0.5
+    total = float(np.clip(total, 2.5, 500))
+    rh = min(rh, total * 0.6)
+    wall = max(total - rh - (min_height or 0.0), 1.0)
+    return BuildingSpec(poly, style, wall, shape if rh > 0.3 else "flat", rh, float(min_height or 0.0))
+
+
+def _flat_normal(pts):
+    n = np.cross(pts[1] - pts[0], pts[2] - pts[0])
+    ln = np.linalg.norm(n)
+    return n / ln if ln > 1e-9 else np.array([0.0, 0.0, 1.0])
+
+
+def _add_face(mb: MeshBuilder, pts, uv, want=None):
+    """Add a convex planar polygon (fan) with flat normal; flipped to face `want` if given."""
+    pts = np.asarray(pts, float)
+    k = len(pts)
+    tris = np.column_stack([np.zeros(k - 2, int), np.arange(1, k - 1), np.arange(2, k)])
+    n = _flat_normal(pts)
+    if want is not None and np.dot(n, want) < 0:
+        tris = tris[:, [0, 2, 1]]
+        n = -n
+    mb.add(pts, uv, tris, np.tile(n, (k, 1)))
+
+
+def build_building(spec: BuildingSpec, model: TerrainModel, walls: dict, roofs_flat: MeshBuilder,
+                   roofs_pitched: MeshBuilder):
+    """Walls (per facade style) + roof for one building or building:part."""
+    from .textures import facade_scale
+
+    poly = orient(spec.poly.simplify(0.25), sign=1.0)
+    if poly.is_empty or not isinstance(poly, Polygon) or poly.area < 6:
+        return False
+    ring = np.asarray(poly.exterior.coords)[:-1]
+    if len(ring) < 3:
+        return False
+    g = model.height(ring)
+    g_lo, g_hi = float(g.min()), float(g.max())
+    base = g_lo - 0.6 if spec.min_height <= 0 else g_hi + spec.min_height
+    eave = g_hi + spec.min_height + spec.wall_height
+    top = eave + spec.roof_height
+    tw, th = facade_scale(spec.style)
+    wmb = walls.setdefault(spec.style, MeshBuilder())
+
+    # walls (one quad per footprint edge, outward normals; UVs in window bays / storeys)
+    a, b = ring, np.roll(ring, -1, axis=0)
+    m = len(ring)
+    el = np.linalg.norm(b - a, axis=1)
+    u0 = np.concatenate([[0], np.cumsum(el)[:-1]]) / tw
+    u1 = u0 + el / tw
+    pos = np.empty((m, 4, 3))
+    pos[:, 0, :2], pos[:, 1, :2], pos[:, 2, :2], pos[:, 3, :2] = a, b, b, a
+    pos[:, 0, 2] = pos[:, 1, 2] = base
+    pos[:, 2, 2] = pos[:, 3, 2] = eave
+    vb = (eave - base) / th
+    uv = np.stack([np.column_stack([u0, np.full(m, vb)]), np.column_stack([u1, np.full(m, vb)]),
+                   np.column_stack([u1, np.zeros(m)]), np.column_stack([u0, np.zeros(m)])], 1)
+    d = b - a
+    nrm = np.column_stack([d[:, 1], -d[:, 0], np.zeros(m)])
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-9)
+    k = np.arange(m) * 4
+    tris = np.vstack([np.column_stack([k, k + 1, k + 2]), np.column_stack([k, k + 2, k + 3])])
+    wmb.add(pos.reshape(-1, 3), uv.reshape(-1, 2), tris, np.repeat(nrm, 4, axis=0))
+
+    up = np.array([0.0, 0.0, 1.0])
+    shape = spec.roof_shape
+    rect = None
+    if shape in ("gabled", "hipped"):
+        r = poly.minimum_rotated_rectangle
+        if isinstance(r, Polygon) and poly.area / max(r.area, 1e-6) >= 0.75:
+            rect = np.asarray(r.exterior.coords)[:4]
+        else:
+            shape = "pyramidal" if poly.area / max(poly.convex_hull.area, 1e-6) > 0.9 else "flat"
+    if shape == "pyramidal" and poly.area / max(poly.convex_hull.area, 1e-6) <= 0.9:
+        shape = "flat"
+
+    if shape == "flat":
+        try:
+            tl = [np.asarray(t.exterior.coords)[:3] for t in shapely.constrained_delaunay_triangles(poly).geoms]
         except Exception:
             tl = []
         if tl:
             tp = np.vstack(tl)
-            tp3 = np.column_stack([tp, np.full(len(tp), top)])
             ti = np.arange(len(tp)).reshape(-1, 3)
             c = (tp[ti[:, 1], 0] - tp[ti[:, 0], 0]) * (tp[ti[:, 2], 1] - tp[ti[:, 0], 1]) - \
                 (tp[ti[:, 1], 1] - tp[ti[:, 0], 1]) * (tp[ti[:, 2], 0] - tp[ti[:, 0], 0])
             ti[c < 0] = ti[c < 0][:, [0, 2, 1]]
-            roofs.add(tp3, tp / 6.0, ti, np.tile([0, 0, 1.0], (len(tp), 1)))
-        count += 1
-    return count
+            roofs_flat.add(np.column_stack([tp, np.full(len(tp), eave)]), tp / 6.0, ti, np.tile(up, (len(tp), 1)))
+        return True
+
+    if shape == "pyramidal":
+        apex = np.array([*np.asarray(poly.centroid.coords)[0], top])
+        for i in range(m):
+            p0 = np.array([*a[i], eave])
+            p1 = np.array([*b[i], eave])
+            _add_face(roofs_pitched, [p0, p1, apex], np.array([p0[:2], p1[:2], apex[:2]]) / 4.0, up)
+        return True
+
+    # gabled / hipped on the minimum rotated rectangle
+    r0, r1, r2, r3 = rect
+    if np.linalg.norm(r1 - r0) < np.linalg.norm(r2 - r1):
+        r0, r1, r2, r3 = r1, r2, r3, r0  # make r0->r1 a long side
+    L = np.linalg.norm(r1 - r0)
+    W = np.linalg.norm(r2 - r1)
+    A = (r0 + r3) / 2
+    B = (r1 + r2) / 2
+    if shape == "hipped" and L > W * 1.05:
+        dirv = (B - A) / max(np.linalg.norm(B - A), 1e-9)
+        A, B = A + dirv * W / 2, B - dirv * W / 2
+    elif shape == "hipped":
+        A = B = (A + B) / 2
+    E = lambda q: np.array([q[0], q[1], eave])  # noqa: E731
+    T = lambda q: np.array([q[0], q[1], top])  # noqa: E731
+    centre = np.array([*((r0 + r2) / 2), eave])
+    faces = [[E(r0), E(r1), T(B), T(A)], [E(r2), E(r3), T(A), T(B)]]
+    for f in faces:
+        f = [q for i, q in enumerate(f) if i == 0 or np.linalg.norm(q - f[i - 1]) > 1e-6]
+        if len(f) >= 3:
+            want = np.mean(f, axis=0) - centre
+            want[2] = abs(want[2]) + 0.5
+            _add_face(roofs_pitched, f, np.array([q[:2] for q in f]) / 4.0, want)
+    ends = [[E(r1), E(r2), T(B)], [E(r3), E(r0), T(A)]]
+    for f in ends:
+        out = np.mean(f, axis=0) - centre
+        out[2] = 0
+        if shape == "hipped":
+            out[2] = 0.5
+            _add_face(roofs_pitched, f, np.array([q[:2] for q in f]) / 4.0, out)
+        else:  # gable wall, facade texture
+            uvs = np.array([[0, (top - eave) / th], [W / tw, (top - eave) / th], [W / tw / 2, 0]])
+            _add_face(wmb, f, uvs, out)
+    return True
 
 
 # ------------------------------------------------------------------ trees

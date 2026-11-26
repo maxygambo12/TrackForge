@@ -30,7 +30,7 @@ from . import geometry as G
 from . import package as PK
 from . import textures as TX
 from .meshutil import MeshBuilder, grid_chunks, submesh
-from .network import Network, area_mode, road_mode, road_samples
+from .network import Network, area_mode, road_mode, road_mode_with_side_roads, road_samples
 from .scene import Dummy, Material, Mesh, Scene, Texture, dummy_matrix, vertex_normals
 
 STEPS = [
@@ -52,6 +52,7 @@ class BuildOptions:
     trees: bool = True
     satellite: bool = True
     walls: bool = False
+    side_roads: bool = True  # road mode: also model every road inside the corridor
 
 
 @dataclass
@@ -181,7 +182,11 @@ class Builder:
             bbox, progress=lambda f: self.p("elevation", 0.1 + 0.6 * f, "Downloading terrain tiles"))
         self.p("elevation", 0.8, "Building road centerlines")
         if req.mode == "road":
-            net = road_mode(req.path, ways, self.proj, hm)
+            if opt.side_roads:
+                self.p("elevation", 0.85, "Adding side roads inside the corridor")
+                net = road_mode_with_side_roads(req.path, ways, self.proj, hm, domain)
+            else:
+                net = road_mode(req.path, ways, self.proj, hm)
         else:
             net = area_mode(req.polygon, ways, self.proj, hm)
             domain = unary_union([domain, G_road_band(net, 25.0)])
@@ -223,6 +228,7 @@ class Builder:
                     self.progress("terrain", 0.8, msg)
                     self.warnings.append(msg)
         self.terrain_materials = []
+        self.sat_tiles = []
         tnrm = vertex_normals(tpos, ttri)
         if sat is not None:
             self._satellite_terrain(sat, tpos, ttri, tnrm)
@@ -281,6 +287,13 @@ class Builder:
         self.out.mkdir(parents=True, exist_ok=True)
         self.p("objects", 0.95, "Writing 3D preview")
         write_glb(self.scene, glb_path)
+        # where the driver sits, for the viewer's "driver view" (AC frame == glTF frame, metres)
+        start = next((d for d in self.scene.dummies if d.name == "AC_START_0"), None)
+        if start is not None:
+            (self.out / "preview.json").write_text(json.dumps({
+                "start": {"pos": start.matrix[3, :3].round(3).tolist(), "fwd": start.matrix[2, :3].round(4).tolist()},
+                "units": "metres",
+            }))
         self.stats.update(self.scene.stats())
 
         if preview_only:
@@ -306,6 +319,7 @@ class Builder:
 
     # ------------------------------------------------------------------ pieces
     def _satellite_terrain(self, sat, tpos, ttri, tnrm, max_tex=8192, margin=64):
+        self.sat_tiles = []
         img = sat.image
         H, W = img.shape[:2]
         lon, lat = self.proj.inv(tpos[:, 0], tpos[:, 1])
@@ -332,6 +346,7 @@ class Builder:
                 crop = crop.resize((tw, th), Image.LANCZOS)
                 name = f"terrain_sat_{k}"
                 self.material(name, f"{name}.dds", crop, ksAmbient=0.55, ksDiffuse=0.3)
+                self.sat_tiles.append((name, (x0, y0, x1, y1), (ex0, ey0, ex1, ey1)))
                 self.terrain_materials.append(name)
                 uv = np.column_stack([(px - ex0) / (ex1 - ex0), (py - ey0) / (ey1 - ey0)])
                 p, n, u, t = submesh(tpos, tnrm, uv, ttri, tri_ids)
@@ -343,35 +358,53 @@ class Builder:
         if feats is None or not (opt.buildings or opt.trees):
             self.p("objects", 1.0, "Skipped")
             return
-        band = G_road_band(net, G.SHOULDER + 3.0)
+        band = G_road_band(net, G.SHOULDER + 0.3)  # paved road + shoulder: no buildings on it
         n_b = 0
         b_polys_enu = []
         if opt.buildings and feats.buildings:
-            self.p("objects", 0.1, f"Extruding {len(feats.buildings)} buildings")
-            self.material("bldg_facade", "facade.dds", TX.facade(), ksAmbient=0.45, ksDiffuse=0.5)
-            self.material("bldg_roof", "roof.dds", TX.roof(), ksAmbient=0.45, ksDiffuse=0.5)
+            self.p("objects", 0.1, f"Modelling {len(feats.buildings)} buildings")
             centre_line = LineString(net.main.xy)
             band_p, dom_p = prep(band), prep(domain)
             cand = []
             for b in feats.buildings:
-                poly = Polygon(self.proj.fwd_pts(np.asarray(b.polygon.exterior.coords)))
+                poly = Polygon(self.proj.fwd_pts(np.asarray(b.polygon.exterior.coords)),
+                               [self.proj.fwd_pts(np.asarray(r.coords)) for r in b.polygon.interiors])
                 if not poly.is_valid:
                     poly = poly.buffer(0)
                 if poly.is_empty or not isinstance(poly, Polygon):
                     continue
-                if not dom_p.contains(poly.centroid) or band_p.intersects(poly):
+                if not dom_p.contains(poly.centroid):
                     continue
-                h = b.height or (b.levels * 3.2 if b.levels else 8.0)
-                cand.append((centre_line.distance(poly.centroid), poly, float(np.clip(h, 3, 250))))
+                if band_p.intersects(poly):
+                    # trim the bit overlapping the road (footprints often touch the kerb line)
+                    rest = poly.difference(band)
+                    rest = max(getattr(rest, "geoms", [rest]), key=lambda g: g.area, default=None)
+                    if rest is None or not isinstance(rest, Polygon) or rest.area < 0.6 * poly.area:
+                        continue
+                    poly = rest
+                cand.append((centre_line.distance(poly.centroid), poly, b))
+            # OSM rule: when a building has building:part pieces, draw the parts, not the outline
+            parts = [c for c in cand if c[2].is_part]
+            if parts:
+                from shapely import STRtree
+                tree = STRtree([c[1].representative_point() for c in parts])
+                cand = [c for c in cand if c[2].is_part or len(tree.query(c[1], predicate="contains")) == 0]
             cand.sort(key=lambda c: c[0])
-            cand = cand[:5000]
+            cand = cand[:6000]
             b_polys_enu = [c[1] for c in cand]
-            wmb, rmb = MeshBuilder(), MeshBuilder()
-            n_b = G.build_buildings(b_polys_enu, [c[2] for c in cand], model, wmb, rmb)
-            pos, uv, nrm, idx = wmb.arrays()
-            self.add_mesh("1WALL_bldg", "bldg_facade", pos, uv, idx, nrm, group="objects", cast_shadows=True)
-            pos, uv, nrm, idx = rmb.arrays()
-            self.add_mesh("bldg_roof", "bldg_roof", pos, uv, idx, nrm, group="objects", cast_shadows=True)
+            walls: dict = {}
+            rflat, rpitch = MeshBuilder(), MeshBuilder()
+            for _, poly, b in cand:
+                spec = G.plan_building(poly, b.kind, b.height, b.levels, b.min_height, b.roof_shape,
+                                       b.roof_height, b.roof_levels)
+                if G.build_building(spec, model, walls, rflat, rpitch):
+                    n_b += 1
+            for style, mb in walls.items():
+                mat = f"bldg_{style}"
+                self.material(mat, f"facade_{style}.dds", TX.facade(style), ksAmbient=0.45, ksDiffuse=0.5)
+                pos, uv, nrm, idx = mb.arrays()
+                self.add_mesh(f"1WALL_bldg_{style}", mat, pos, uv, idx, nrm, group="objects", cast_shadows=True)
+            self._roofs(rflat, rpitch)
         self.stats["buildings"] = n_b
         n_t = 0
         if opt.trees and (feats.tree_areas or feats.tree_points or feats.tree_rows):
@@ -398,6 +431,43 @@ class Builder:
                 n_t = len(P)
         self.stats["trees"] = n_t
         self.p("objects", 0.9, f"{n_b} buildings, {n_t} trees")
+
+    def _roofs(self, rflat: MeshBuilder, rpitch: MeshBuilder):
+        """Roofs show the real roof from the satellite photo when imagery is available."""
+        if self.sat is not None and self.sat_tiles:
+            parts = [mb.arrays() for mb in (rflat, rpitch) if not mb.empty()]
+            if not parts:
+                return
+            pos = np.vstack([q[0] for q in parts])
+            nrm = np.vstack([q[2] for q in parts])
+            off, idx = 0, []
+            for q in parts:
+                idx.append(q[3] + off)
+                off += len(q[0])
+            idx = np.vstack(idx)
+            lon, lat = self.proj.inv(pos[:, 0], pos[:, 1])
+            px, py = self.sat.pixel_of(lon, lat)
+            cx, cy = px[idx].mean(1), py[idx].mean(1)
+            for name, (x0, y0, x1, y1), (ex0, ey0, ex1, ey1) in self.sat_tiles:
+                tri_ids = np.nonzero((cx >= x0) & (cx < x1) & (cy >= y0) & (cy < y1))[0]
+                if not len(tri_ids):
+                    continue
+                uv = np.column_stack([(px - ex0) / (ex1 - ex0), (py - ey0) / (ey1 - ey0)])
+                p_, n_, u_, t_ = submesh(pos, nrm, uv, idx, tri_ids)
+                rmat = f"roof_{name}"  # same texture as the terrain tile; lives in the main KN5
+                if rmat not in self.scene.materials:
+                    self.scene.add_material(Material(rmat, textures={"txDiffuse": f"{name}.dds"},
+                                                     props={"ksAmbient": 0.55, "ksDiffuse": 0.35}))
+                self.add_mesh(f"bldg_roof_{name}", rmat, p_, u_, t_, n_, cast_shadows=True)
+            return
+        if not rflat.empty():
+            self.material("bldg_roof", "roof.dds", TX.roof(), ksAmbient=0.45, ksDiffuse=0.5)
+            pos, uv, nrm, idx = rflat.arrays()
+            self.add_mesh("bldg_roof_flat", "bldg_roof", pos, uv, idx, nrm, group="objects", cast_shadows=True)
+        if not rpitch.empty():
+            self.material("bldg_roof_tiles", "roof_tiles.dds", TX.roof_tiles(), ksAmbient=0.45, ksDiffuse=0.5)
+            pos, uv, nrm, idx = rpitch.arrays()
+            self.add_mesh("bldg_roof_pitched", "bldg_roof_tiles", pos, uv, idx, nrm, group="objects", cast_shadows=True)
 
     def _surface(self, xy):
         """Road surface height at points on/near the main line (absolute)."""
@@ -510,8 +580,8 @@ class Builder:
         self._preview_png().save(track_dir / "ui" / "preview.png")
 
         self.p("package", 0.8, "CSP config")
-        occl = [m for m in ("road_asphalt", "road_asphalt_plain", "road_shoulder", "wall_guardrail", "bldg_facade", "bldg_roof")
-                if m in self.scene.materials]
+        occl = [m for m in self.scene.materials
+                if m.startswith(("road_", "wall_", "bldg_", "roof_"))]
         (track_dir / "extension" / "ext_config.ini").write_text(PK.ext_config_ini(self.terrain_materials, occl))
         (track_dir / TRACKFORGE_MARKER).write_text(json.dumps({
             "generator": "TrackForge", "track_id": req.track_id, "name": req.name,

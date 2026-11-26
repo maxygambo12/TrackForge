@@ -6,13 +6,15 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
-from shapely.geometry import LineString, Polygon
+from scipy.spatial import cKDTree
+from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import unary_union
 from shapely.prepared import prep
 
 from ..geo.projection import LocalProjection
 from ..services.elevation import Heightmap
 from ..services.overpass import Way
-from .meshutil import cumlen, grade_limit, moving_average, resample, smooth_xy
+from .meshutil import cumlen, grade_limit, moving_average, resample, smooth_xy, tangents
 
 STEP = 2.0  # centerline sample spacing (m)
 LANE_W = 3.5
@@ -157,12 +159,54 @@ def area_mode(polygon_lonlat, ways: list[Way], proj: LocalProjection, hm: Height
     poly = Polygon(proj.fwd_pts(polygon_lonlat))
     if not poly.is_valid:
         poly = poly.buffer(0)
-    ppoly = prep(poly)
+    lines, junctions = _network_lines(poly, ways, proj, hm)
+    if not lines:
+        raise ValueError("No drivable roads inside the area.")
+    main = _longest_chain(lines)
+    return Network(lines, main, junctions)
+
+
+def road_mode_with_side_roads(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap,
+                              corridor) -> Network:
+    """The routed road plus every other drivable road inside the corridor.
+
+    Side roads are clipped where they meet the main road's surface, and their ends there
+    are pinned to the main road's height so the junction is seamless.
+    """
+    net = road_mode(path_lonlat, ways, proj, hm)
+    main = net.main
+    band = main_band(main, extra=0.8)
+    side, junctions = _network_lines(corridor, ways, proj, hm, cut_out=band, main=main)
+    return Network([main] + side, main, junctions)
+
+
+def main_band(ln: RoadLine, extra: float = 0.8):
+    """Polygon covering the paved road (+extra m each side), following its varying width."""
+    xy = np.vstack([ln.xy, ln.xy[:1]]) if ln.closed else ln.xy
+    hw = np.concatenate([ln.hw, ln.hw[:1]]) if ln.closed else ln.hw
+    t = tangents(xy, False)
+    nrm = np.column_stack([-t[:, 1], t[:, 0]]) * (hw + extra)[:, None]
+    left, right = xy + nrm, xy - nrm
+    quads = [Polygon([left[i], left[i + 1], right[i + 1], right[i]]) for i in range(len(xy) - 1)]
+    quads = [q if q.is_valid else q.buffer(0) for q in quads]
+    disc_ends = [] if ln.closed else [Point(xy[0]).buffer(hw[0] + extra), Point(xy[-1]).buffer(hw[-1] + extra)]
+    return unary_union(quads + disc_ends).buffer(0.05)
+
+
+def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, cut_out=None,
+                   main: RoadLine | None = None):
+    """OSM ways inside `poly` -> smoothed RoadLines split at junctions, heights pinned.
+
+    cut_out: area removed from every road (the main road's surface in road mode); road ends
+    on its border are pinned to `main`'s height.
+    """
+    region = poly.difference(cut_out) if cut_out is not None else poly
+    pregion = prep(region)
     ways = [w for w in ways if w.tags.get("tunnel") not in ("yes", "building_passage") and len(w.coords) >= 2]
     ways_xy = {w.id: proj.fwd_pts(w.coords) for w in ways}
-    ways = [w for w in ways if ppoly.intersects(LineString(ways_xy[w.id]))]
+    ways = [w for w in ways if pregion.intersects(LineString(ways_xy[w.id]))]
     if not ways:
-        raise ValueError("No drivable roads inside the area.")
+        return [], []
 
     # Split ways at junction nodes (degree != 2) so junction heights can be pinned.
     deg: dict[int, int] = {}
@@ -178,14 +222,15 @@ def area_mode(polygon_lonlat, ways: list[Way], proj: LocalProjection, hm: Height
             if b > a:
                 pieces.append((xy[a:b + 1], w.tags, w.nodes[a], w.nodes[b]))
 
+    on_main = (lambda pt: cut_out.distance(Point(pt)) < 0.5) if cut_out is not None else (lambda pt: False)
     lines: list[RoadLine] = []
     free = 0
     for xy, tags, ka, kb in pieces:
         ls = LineString(xy)
-        if poly.contains(ls):
+        if region.contains(ls):
             parts = [(xy, ka, kb)]
         else:
-            g = ls.intersection(poly)
+            g = ls.intersection(region)
             geoms = [g] if isinstance(g, LineString) else list(getattr(g, "geoms", []))
             parts = []
             for gg in geoms:
@@ -198,52 +243,60 @@ def area_mode(polygon_lonlat, ways: list[Way], proj: LocalProjection, hm: Height
         for c, sa, sb in parts:
             if cumlen(c)[-1] < 6:
                 continue
-            if sa is None:
+            keys = []
+            for k, pt in ((sa, c[0]), (sb, c[-1])):
                 free += 1
-                sa = f"free{free}"
-            if sb is None:
-                free += 1
-                sb = f"free{free}"
+                if k is None or on_main(pt):
+                    k = f"main{free}" if on_main(pt) else f"free{free}"
+                keys.append(k)
             rs = resample(c, STEP)
             rs = smooth_xy(rs, STEP, 5.0, False) if len(rs) > 4 else rs
             hw = np.full(len(rs), half_width_from_tags(tags))
             kind = tags.get("highway", "road")
-            ln = RoadLine(rs, np.zeros(len(rs)), hw, kind=kind, name=tags.get("name", ""), ends=(sa, sb))
+            ln = RoadLine(rs, np.zeros(len(rs)), hw, kind=kind, name=tags.get("name", ""), ends=tuple(keys))
             ln.h = smooth_heights(_sample_h(hm, proj, rs), ln.s, False)
             lines.append(ln)
     if not lines:
-        raise ValueError("No drivable roads inside the area.")
-
-    # Pin heights at junctions and blend each line into the shared value.
-    ends: dict = {}
-    for li, ln in enumerate(lines):
-        for side, key in ((0, ln.ends[0]), (1, ln.ends[1])):
-            if not str(key).startswith("free"):
-                ends.setdefault(key, []).append((li, side))
-    junctions = []
-    for key, members in ends.items():
-        if len(members) < 2:
-            continue
-        hs = [lines[li].h[0 if side == 0 else -1] for li, side in members]
-        target = float(np.mean(hs))
-        for li, side in members:
-            ln = lines[li]
-            delta = target - ln.h[0 if side == 0 else -1]
-            r = max(min(40.0, ln.length * 0.5), 1e-3)
-            d = ln.s if side == 0 else (ln.s[-1] - ln.s)
-            ln.h = ln.h + delta * np.clip(1 - d / r, 0, 1)
-        li, side = members[0]
-        pt = lines[li].xy[0 if side == 0 else -1]
-        rad = max(lines[l].hw[0 if s == 0 else -1] for l, s in members) + 1.0
-        junctions.append((pt.copy(), target, rad))
+        return [], []
 
     # Tiny per-class lifts so overlapping ribbons at junctions don't z-fight.
     order = sorted(range(len(lines)), key=lambda i: (PRIORITY.get(lines[i].kind.replace("_link", ""), 0), i))
     for rank, i in enumerate(order):
         lines[i].lift = 0.004 * (rank % 5)
 
-    main = _longest_chain(lines)
-    return Network(lines, main, junctions)
+    def ramp(ln: RoadLine, side: int, target: float):
+        delta = target - ln.h[0 if side == 0 else -1]
+        r = max(min(40.0, ln.length * 0.5), 1e-3)
+        d = ln.s[: len(ln.h)] if side == 0 else (ln.s[len(ln.h) - 1] - ln.s[: len(ln.h)])
+        ln.h = ln.h + delta * np.clip(1 - d / r, 0, 1)
+
+    # Ends that touch the main road take its surface height there (seamless junction).
+    if main is not None:
+        mtree = cKDTree(main.xy)
+        for ln in lines:
+            for side, key in ((0, ln.ends[0]), (1, ln.ends[1])):
+                if str(key).startswith("main"):
+                    _, j = mtree.query(ln.xy[0 if side == 0 else -1])
+                    ramp(ln, side, float(main.h[j] + main.lift) - ln.lift)
+
+    # Pin heights at shared junction nodes and blend each line into the shared value.
+    ends: dict = {}
+    for li, ln in enumerate(lines):
+        for side, key in ((0, ln.ends[0]), (1, ln.ends[1])):
+            if not str(key).startswith(("free", "main")):
+                ends.setdefault(key, []).append((li, side))
+    junctions = []
+    for key, members in ends.items():
+        if len(members) < 2:
+            continue
+        target = float(np.mean([lines[li].h[0 if side == 0 else -1] for li, side in members]))
+        for li, side in members:
+            ramp(lines[li], side, target)
+        li, side = members[0]
+        pt = lines[li].xy[0 if side == 0 else -1]
+        rad = max(lines[l].hw[0 if s == 0 else -1] for l, s in members) + 1.0
+        junctions.append((pt.copy(), target, rad))
+    return lines, junctions
 
 
 def _longest_chain(lines: list[RoadLine]) -> RoadLine:
