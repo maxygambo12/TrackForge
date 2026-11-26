@@ -1,0 +1,597 @@
+"""Build orchestrator: request -> Scene -> KN5 + Assetto Corsa track folder."""
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+import shapely
+from PIL import Image, ImageDraw
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.ops import unary_union
+
+from ..export.dds import dds_bgra, dds_dxt1
+from ..export.exporter import get_exporter
+from ..export.preview import write_glb
+from ..geo.projection import LocalProjection, enu_to_ac
+from ..services import geocode
+from ..services.elevation import load_heightmap
+from ..services.imagery import load_satellite, token as imagery_token
+from ..services.osm_features import fetch_features
+from ..services.overpass import roads_in_bbox
+from ..services.tiles import tile_bounds
+from . import geometry as G
+from . import package as PK
+from . import textures as TX
+from .meshutil import MeshBuilder, grid_chunks, submesh
+from .network import Network, area_mode, road_mode, road_samples
+from .scene import Dummy, Material, Mesh, Scene, Texture, dummy_matrix, vertex_normals
+
+STEPS = [
+    ("osm", "Fetching OSM data"),
+    ("elevation", "Elevation"),
+    ("terrain", "Terrain mesh"),
+    ("roads", "Roads"),
+    ("objects", "Objects"),
+    ("kn5", "Writing KN5"),
+    ("package", "Packaging"),
+]
+
+TRACKFORGE_MARKER = "trackforge.json"
+
+
+@dataclass
+class BuildOptions:
+    buildings: bool = True
+    trees: bool = True
+    satellite: bool = True
+    walls: bool = False
+
+
+@dataclass
+class BuildRequest:
+    name: str
+    track_id: str
+    mode: str  # "road" | "area"
+    path: list[list[float]] = field(default_factory=list)  # [[lon, lat], ...]
+    polygon: list[list[float]] = field(default_factory=list)
+    width_m: float = 300.0
+    options: BuildOptions = field(default_factory=BuildOptions)
+
+    @staticmethod
+    def from_dict(d: dict) -> "BuildRequest":
+        d = dict(d)
+        d["options"] = BuildOptions(**d.get("options", {}))
+        return BuildRequest(**d)
+
+
+class BuildCancelled(Exception):
+    pass
+
+
+ProgressFn = Callable[[str, float, str], None]
+
+
+def _preview_img(img: Image.Image, max_side: int = 2048) -> Image.Image:
+    im = img.copy()
+    im.thumbnail((max_side, max_side), Image.LANCZOS)
+    return im
+
+
+def _pow2(n: int, cap: int) -> int:
+    return int(min(cap, 2 ** max(2, round(math.log2(max(4, n))))))
+
+
+class Builder:
+    def __init__(self, req: BuildRequest, out_dir: Path, progress: ProgressFn,
+                 cancelled: Callable[[], bool] = lambda: False, offline: bool = False):
+        """offline=True: flat ground, no OSM/imagery downloads (used for the test track)."""
+        self.offline = offline
+        self.req = req
+        self.out = out_dir
+        self.progress = progress
+        self.cancelled = cancelled
+        self.scene = Scene()
+        self.stats: dict = {}
+        self.warnings: list[str] = []
+
+    # ------------------------------------------------------------------ helpers
+    def p(self, step, frac, msg=""):
+        if self.cancelled():
+            raise BuildCancelled()
+        self.progress(step, float(frac), msg)
+
+    def add_mesh(self, name, material, pos_enu, uv, idx, normals_enu=None, chunk: float | None = 400.0, **kw):
+        """ENU arrays -> AC frame Mesh(es), optionally chunked on a spatial grid."""
+        if len(idx) == 0:
+            return
+        pos = enu_to_ac(pos_enu)
+        pos[:, 1] -= self.base
+        nrm = enu_to_ac(normals_enu) if normals_enu is not None else vertex_normals(pos, idx)
+        nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-9)
+        groups = grid_chunks(pos, idx, chunk) if chunk else [np.arange(len(idx))]
+        for k, tri_ids in enumerate(groups):
+            p, n, u, t = submesh(pos, nrm, uv, idx, tri_ids) if len(groups) > 1 else (pos, nrm, uv, idx)
+            self.scene.meshes.append(Mesh(f"{name}_{k}" if len(groups) > 1 else name, material,
+                                          p.astype(np.float32), n.astype(np.float32),
+                                          np.asarray(u, np.float32), t.astype(np.int64), **kw))
+
+    def material(self, name, tex_name, img: Image.Image, alpha=False, **props):
+        if tex_name not in self.scene.textures:
+            data = dds_bgra(img) if alpha else dds_dxt1(img)
+            self.scene.add_texture(Texture(tex_name, data, _preview_img(img, 1024)))
+        self.scene.add_material(Material(
+            name, shader="ksPerPixelAT" if alpha else "ksPerPixel",
+            textures={"txDiffuse": tex_name}, props=props, alpha_tested=alpha,
+        ))
+
+    # ------------------------------------------------------------------ steps
+    def run(self, preview_only: bool = False) -> dict:
+        t0 = time.time()
+        req = self.req
+        opt = req.options
+
+        # 01 OSM ------------------------------------------------------------
+        self.p("osm", 0.05, "Preparing selection")
+        if req.mode == "road":
+            if len(req.path) < 2:
+                raise ValueError("Draw a road with at least two points first.")
+            sel = np.asarray(req.path, dtype=float)
+        else:
+            if len(req.polygon) < 3:
+                raise ValueError("Draw an area with at least three corners first.")
+            sel = np.asarray(req.polygon, dtype=float)
+        self.proj = LocalProjection.for_points(sel)
+        if req.mode == "road":
+            line = LineString(self.proj.fwd_pts(sel))
+            domain = line.buffer(float(req.width_m), quad_segs=8)
+        else:
+            domain = Polygon(self.proj.fwd_pts(sel))
+            if not domain.is_valid:
+                domain = domain.buffer(0)
+        if domain.area > 150e6:
+            raise ValueError(f"Selection is {domain.area / 1e6:.0f} km²; the limit is 150 km². Draw a smaller area.")
+        bb_ll = self.proj.inv_pts(np.asarray(domain.buffer(60).exterior.coords))
+        bbox = (bb_ll[:, 0].min(), bb_ll[:, 1].min(), bb_ll[:, 0].max(), bb_ll[:, 1].max())
+        self.p("osm", 0.2, "Downloading road network")
+        ways = [] if self.offline else roads_in_bbox(bbox, max_tiles=400)
+        feats = None
+        if (opt.buildings or opt.trees) and not self.offline:
+            self.p("osm", 0.6, "Downloading buildings and vegetation")
+            try:
+                feats = fetch_features(bbox)
+            except Exception as ex:  # objects are optional; don't fail the build
+                self.progress("osm", 0.9, f"Skipping buildings/trees: {ex}")
+                self.warnings.append(f"Buildings/trees skipped: {ex}")
+        self.p("osm", 1.0, f"{len(ways)} road ways")
+
+        # 02 Elevation ------------------------------------------------------
+        self.p("elevation", 0.0, "Downloading terrain tiles")
+        hm = FlatHeightmap() if self.offline else load_heightmap(
+            bbox, progress=lambda f: self.p("elevation", 0.1 + 0.6 * f, "Downloading terrain tiles"))
+        self.p("elevation", 0.8, "Building road centerlines")
+        if req.mode == "road":
+            net = road_mode(req.path, ways, self.proj, hm)
+        else:
+            net = area_mode(req.polygon, ways, self.proj, hm)
+            domain = unary_union([domain, G_road_band(net, 25.0)])
+        self.net, self.domain = net, domain
+        self.p("elevation", 1.0, f"Elevation zoom {hm.mosaic.zoom}")
+
+        def natural(xy):
+            lon, lat = self.proj.inv(xy[:, 0], xy[:, 1])
+            return hm.sample(lon, lat)
+
+        samples = road_samples(net)
+        model = G.TerrainModel(natural, samples)
+        self.model = model
+
+        # 03 Terrain ---------------------------------------------------------
+        self.p("terrain", 0.05, "Placing terrain vertices")
+        pts2d, sn, sf = G.terrain_points(domain, net, model)
+        self.p("terrain", 0.3, f"Triangulating {len(pts2d):,} points")
+        tpos, ttri = G.terrain_mesh(domain, pts2d, model)
+        self.base = float(np.floor(min(tpos[:, 2].min(), samples[:, 2].min()) - 1.0))
+        self.p("terrain", 0.5, "Texturing terrain")
+        sat = None
+        if opt.satellite and not self.offline:
+            dom_ll = Polygon(self.proj.inv_pts(np.asarray(domain.buffer(30).convex_hull.exterior.coords)))
+
+            def need(z, x, y):
+                return dom_ll.intersects(box(*tile_bounds(z, x, y)))
+            if not imagery_token():
+                self.progress("terrain", 0.8, "No MAPBOX_TOKEN set; using procedural grass")
+                self.warnings.append("No MAPBOX_TOKEN set: terrain uses a procedural grass texture.")
+            else:
+                try:
+                    sat = load_satellite(bbox, progress=lambda f: self.p("terrain", 0.5 + 0.3 * f, "Downloading satellite imagery"),
+                                         tile_filter=need)
+                except BuildCancelled:
+                    raise
+                except Exception as ex:
+                    msg = f"Satellite imagery unavailable ({ex}); using procedural grass"
+                    self.progress("terrain", 0.8, msg)
+                    self.warnings.append(msg)
+        self.terrain_materials = []
+        tnrm = vertex_normals(tpos, ttri)
+        if sat is not None:
+            self._satellite_terrain(sat, tpos, ttri, tnrm)
+        else:
+            self.material("terrain_grass", "grass.dds", TX.grass(), ksAmbient=0.4, ksDiffuse=0.5)
+            self.terrain_materials.append("terrain_grass")
+            self.add_mesh("1GRASS_terrain", "terrain_grass", tpos, tpos[:, :2] / 16.0, ttri, tnrm, cast_shadows=False)
+        self.sat = sat
+        self.stats["terrain_vertices"] = int(len(tpos))
+        self.stats["terrain_triangles"] = int(len(ttri))
+        self.p("terrain", 1.0, f"{len(ttri):,} terrain triangles")
+
+        # 04 Roads -------------------------------------------------------------
+        self.p("roads", 0.1, "Sweeping road ribbons")
+        self.material("road_asphalt", "asphalt.dds", TX.asphalt(), ksAmbient=0.4, ksDiffuse=0.45)
+        self.material("road_asphalt_plain", "asphalt_plain.dds", TX.asphalt(center_line=False), ksAmbient=0.4, ksDiffuse=0.45)
+        self.material("road_shoulder", "shoulder.dds", TX.shoulder(), ksAmbient=0.4, ksDiffuse=0.45)
+        road_mb, sh_mb = MeshBuilder(), MeshBuilder()
+        for ln in net.lines:
+            G.build_road(ln, road_mb, sh_mb)
+        pos, uv, nrm, idx = road_mb.arrays()
+        self.add_mesh("1ROAD_surface", "road_asphalt", pos, uv, idx, nrm, cast_shadows=False)
+        pos, uv, nrm, idx = sh_mb.arrays()
+        self.add_mesh("1ROAD_shoulder", "road_shoulder", pos, uv, idx, nrm, cast_shadows=False)
+        if net.junctions:
+            j_mb = MeshBuilder()
+            G.build_junctions(net, j_mb)
+            pos, uv, nrm, idx = j_mb.arrays()
+            self.add_mesh("1ROAD_junction", "road_asphalt_plain", pos, uv, idx, nrm, cast_shadows=False)
+        if opt.walls:
+            self.p("roads", 0.6, "Adding walls")
+            self.material("wall_guardrail", "guardrail.dds", TX.guardrail(), ksAmbient=0.4, ksDiffuse=0.5, ksSpecular=0.2, ksSpecularEXP=20)
+            w_mb = MeshBuilder()
+            others = []
+            for ln in net.lines:
+                others.append((ln, LineString(np.vstack([ln.xy, ln.xy[:1]]) if ln.closed else ln.xy)))
+            for i, (ln, _) in enumerate(others):
+                rest = [g.buffer(float(o.hw.max()) + G.SHOULDER + 4.0) for j, (o, g) in enumerate(others) if j != i]
+                gap = unary_union(rest) if rest else None
+                if net.junctions:
+                    jgap = unary_union([Point(xy).buffer(r + 6) for xy, _, r in net.junctions])
+                    gap = jgap if gap is None else gap.union(jgap)
+                skip = (lambda pts, gap=gap: shapely.contains_xy(gap, pts[:, 0], pts[:, 1])) if gap is not None else None
+                G.build_walls(ln, w_mb, skip)
+            pos, uv, nrm, idx = w_mb.arrays()
+            self.add_mesh("1WALL_rail", "wall_guardrail", pos, uv, idx, nrm, cast_shadows=True)
+        self.stats["road_length_m"] = float(sum(ln.length for ln in net.lines))
+        self.p("roads", 1.0, f"{self.stats['road_length_m'] / 1000:.2f} km of road")
+
+        # 05 Objects -------------------------------------------------------------
+        self._objects(feats, opt)
+
+        # spawns / timing (needed by the preview too, for the start marker)
+        self._dummies()
+        glb_path = self.out / "preview.glb"
+        self.out.mkdir(parents=True, exist_ok=True)
+        self.p("objects", 0.95, "Writing 3D preview")
+        write_glb(self.scene, glb_path)
+        self.stats.update(self.scene.stats())
+
+        if preview_only:
+            self.stats["seconds"] = round(time.time() - t0, 1)
+            return {"stats": self.stats, "preview": glb_path.name, "warnings": self.warnings}
+
+        # 06 KN5 ---------------------------------------------------------------
+        track_dir = self.out / "track" / req.track_id
+        if track_dir.exists():
+            shutil.rmtree(track_dir)
+        for sub in ("data", "ui", "ai", "extension"):
+            (track_dir / sub).mkdir(parents=True, exist_ok=True)
+        self.p("kn5", 0.1, f"Encoding {self.stats['vertices']:,} vertices")
+        files = get_exporter("kn5").export(self.scene, track_dir, req.track_id)
+        self.stats["kn5_files"] = [f.name for f in files]
+        self.stats["kn5_bytes"] = int(sum(f.stat().st_size for f in files))
+        self.p("kn5", 1.0, f"{self.stats['kn5_bytes'] / 1e6:.1f} MB")
+
+        # 07 Package -----------------------------------------------------------
+        self._package(track_dir, files)
+        self.stats["seconds"] = round(time.time() - t0, 1)
+        return {"stats": self.stats, "preview": glb_path.name, "track_dir": str(track_dir), "warnings": self.warnings}
+
+    # ------------------------------------------------------------------ pieces
+    def _satellite_terrain(self, sat, tpos, ttri, tnrm, max_tex=8192, margin=64):
+        img = sat.image
+        H, W = img.shape[:2]
+        lon, lat = self.proj.inv(tpos[:, 0], tpos[:, 1])
+        px, py = sat.pixel_of(lon, lat)
+        nx = 1 if W <= max_tex else math.ceil(W / (max_tex - 2 * margin))
+        ny = 1 if H <= max_tex else math.ceil(H / (max_tex - 2 * margin))
+        cw, ch = math.ceil(W / nx), math.ceil(H / ny)
+        cx = px[ttri].mean(1)
+        cy = py[ttri].mean(1)
+        ti = np.clip((cx // cw).astype(int), 0, nx - 1)
+        tj = np.clip((cy // ch).astype(int), 0, ny - 1)
+        k = 0
+        for j in range(ny):
+            for i in range(nx):
+                tri_ids = np.nonzero((ti == i) & (tj == j))[0]
+                if len(tri_ids) == 0:
+                    continue
+                x0, y0 = i * cw, j * ch
+                x1, y1 = min(W, x0 + cw), min(H, y0 + ch)
+                ex0, ey0 = (max(0, x0 - margin), max(0, y0 - margin)) if nx * ny > 1 else (0, 0)
+                ex1, ey1 = (min(W, x1 + margin), min(H, y1 + margin)) if nx * ny > 1 else (W, H)
+                crop = Image.fromarray(img[ey0:ey1, ex0:ex1])
+                tw, th = _pow2(crop.width, max_tex), _pow2(crop.height, max_tex)
+                crop = crop.resize((tw, th), Image.LANCZOS)
+                name = f"terrain_sat_{k}"
+                self.material(name, f"{name}.dds", crop, ksAmbient=0.55, ksDiffuse=0.3)
+                self.terrain_materials.append(name)
+                uv = np.column_stack([(px - ex0) / (ex1 - ex0), (py - ey0) / (ey1 - ey0)])
+                p, n, u, t = submesh(tpos, tnrm, uv, ttri, tri_ids)
+                self.add_mesh(f"1GRASS_terrain_t{k}", name, p, u, t, n, cast_shadows=False)
+                k += 1
+
+    def _objects(self, feats, opt):
+        net, model, domain = self.net, self.model, self.domain
+        if feats is None or not (opt.buildings or opt.trees):
+            self.p("objects", 1.0, "Skipped")
+            return
+        band = G_road_band(net, G.SHOULDER + 3.0)
+        n_b = 0
+        b_polys_enu = []
+        if opt.buildings and feats.buildings:
+            self.p("objects", 0.1, f"Extruding {len(feats.buildings)} buildings")
+            self.material("bldg_facade", "facade.dds", TX.facade(), ksAmbient=0.45, ksDiffuse=0.5)
+            self.material("bldg_roof", "roof.dds", TX.roof(), ksAmbient=0.45, ksDiffuse=0.5)
+            centre_line = LineString(net.main.xy)
+            cand = []
+            for b in feats.buildings:
+                poly = Polygon(self.proj.fwd_pts(np.asarray(b.polygon.exterior.coords)))
+                if not poly.is_valid:
+                    poly = poly.buffer(0)
+                if poly.is_empty or not isinstance(poly, Polygon):
+                    continue
+                if not domain.contains(poly.centroid) or poly.intersects(band):
+                    continue
+                h = b.height or (b.levels * 3.2 if b.levels else 8.0)
+                cand.append((centre_line.distance(poly.centroid), poly, float(np.clip(h, 3, 250))))
+            cand.sort(key=lambda c: c[0])
+            cand = cand[:5000]
+            b_polys_enu = [c[1] for c in cand]
+            wmb, rmb = MeshBuilder(), MeshBuilder()
+            n_b = G.build_buildings(b_polys_enu, [c[2] for c in cand], model, wmb, rmb)
+            pos, uv, nrm, idx = wmb.arrays()
+            self.add_mesh("1WALL_bldg", "bldg_facade", pos, uv, idx, nrm, group="objects", cast_shadows=True)
+            pos, uv, nrm, idx = rmb.arrays()
+            self.add_mesh("bldg_roof", "bldg_roof", pos, uv, idx, nrm, group="objects", cast_shadows=True)
+        self.stats["buildings"] = n_b
+        n_t = 0
+        if opt.trees and (feats.tree_areas or feats.tree_points or feats.tree_rows):
+            self.p("objects", 0.6, "Scattering trees")
+            areas = []
+            for poly, dens in feats.tree_areas:
+                pe = Polygon(self.proj.fwd_pts(np.asarray(poly.exterior.coords)),
+                             [self.proj.fwd_pts(np.asarray(r.coords)) for r in poly.interiors])
+                if not pe.is_valid:
+                    pe = pe.buffer(0)
+                areas.append((pe, dens))
+            pts = self.proj.fwd_pts([(p.x, p.y) for p in feats.tree_points]) if feats.tree_points else None
+            rows = [LineString(self.proj.fwd_pts(np.asarray(r.coords))) for r in feats.tree_rows]
+            excl = G_road_band(net, G.SHOULDER + 4.0)
+            if b_polys_enu:
+                excl = unary_union([excl] + [p.buffer(1.5) for p in b_polys_enu])
+            P = G.scatter_trees(areas, pts, rows, excl, domain, cap=15000)
+            if len(P):
+                self.material("tree", "tree.dds", TX.tree_sprite(), alpha=True, ksAmbient=0.5, ksDiffuse=0.4)
+                tmb = MeshBuilder()
+                G.build_trees(P, model, tmb)
+                pos, uv, nrm, idx = tmb.arrays()
+                self.add_mesh("trees", "tree", pos, uv, idx, nrm, group="objects", cast_shadows=True, chunk=300.0)
+                n_t = len(P)
+        self.stats["trees"] = n_t
+        self.p("objects", 0.9, f"{n_b} buildings, {n_t} trees")
+
+    def _surface(self, xy):
+        """Road surface height at points on/near the main line (absolute)."""
+        d, hr, _ = self.model.road_info(np.atleast_2d(xy))
+        return hr
+
+    def _dummies(self):
+        ln = self.net.main
+        xy, h, hw, s = ln.xy, ln.h + ln.lift, ln.hw, ln.s
+        L = ln.length
+        closed = ln.closed
+        T = G.tangents(xy, closed)
+
+        def at(si):
+            if closed:
+                si = si % L
+                xs = np.vstack([xy, xy[:1]])
+                hs = np.concatenate([h, h[:1]])
+                ws = np.concatenate([hw, hw[:1]])
+                ts = np.vstack([T, T[:1]])
+                ss = s
+            else:
+                si = float(np.clip(si, 0, L))
+                xs, hs, ws, ts, ss = xy, h, hw, T, s
+            p = np.array([np.interp(si, ss, xs[:, 0]), np.interp(si, ss, xs[:, 1])])
+            t = np.array([np.interp(si, ss, ts[:, 0]), np.interp(si, ss, ts[:, 1])])
+            t /= max(np.linalg.norm(t), 1e-9)
+            return p, float(np.interp(si, ss, hs)), float(np.interp(si, ss, ws)), t
+
+        def ac(p2, z):
+            return enu_to_ac(np.array([[p2[0], p2[1], z]]))[0] - np.array([0, self.base, 0])
+
+        def fwd_ac(t):
+            return enu_to_ac(np.array([[t[0], t[1], 0.0]]))[0]
+
+        D = self.scene.dummies
+        gap = 8.0
+        if closed:
+            n_grid = int(np.clip(L // 40, 2, 12))
+            s0 = min(80.0, L * 0.1)
+        else:
+            n_grid = int(np.clip((L - 250) // 30, 1, 8))
+            s0 = 12.0 + n_grid * gap
+        self.n_pits = n_grid
+        for i in range(n_grid):
+            si = s0 - 10.0 - i * gap
+            p, z, w, t = at(si)
+            lat = (w * 0.45) * (1 if i % 2 == 0 else -1) if w > 2.5 else 0.0
+            Lv = np.array([-t[1], t[0]])
+            pp = p + Lv * lat
+            m = dummy_matrix(ac(pp, z + 1.0), fwd_ac(t))
+            D.append(Dummy(f"AC_START_{i}", m))
+            D.append(Dummy(f"AC_PIT_{i}", m.copy()))
+        p, z, w, t = at(max(2.0, s0 - 10.0 - n_grid * gap - 60.0) if not closed else s0 - 150.0)
+        D.append(Dummy("AC_HOTLAP_START_0", dummy_matrix(ac(p, z + 1.0), fwd_ac(t))))
+
+        def gate(prefix, si):
+            p, z, w, t = at(si)
+            Lv = np.array([-t[1], t[0]])
+            for side, sign in (("L", 1), ("R", -1)):
+                D.append(Dummy(f"{prefix}_{side}", dummy_matrix(ac(p + Lv * sign * (w + G.SHOULDER), z + 1.0), fwd_ac(t))))
+
+        if closed:
+            gate("AC_TIME_0", s0)
+            self.timing = {"type": "loop", "start_s": s0}
+        else:
+            finish = max(s0 + 50, L - 15.0)
+            gate("AC_AB_START", s0)
+            gate("AC_AB_FINISH", finish)
+            self.timing = {"type": "p2p", "start_s": s0, "finish_s": finish}
+
+    def _package(self, track_dir: Path, files: list[Path]):
+        req, net = self.req, self.net
+        ln = net.main
+        self.p("package", 0.05, "AI line")
+        # AI line on the main road, ~2 m spacing, at the surface
+        xy, h = ln.xy, ln.h + ln.lift
+        pts = enu_to_ac(np.column_stack([xy, h])) - np.array([0, self.base, 0])
+        side = ln.hw + G.SHOULDER * 0.5
+        if not ln.closed:
+            # drive from the start gate area to the finish
+            pass
+        PK.write_fast_lane(track_dir / "ai" / "fast_lane.ai", pts, side, side, ln.closed)
+
+        self.p("package", 0.25, "Data files")
+        (track_dir / "data" / "surfaces.ini").write_text(PK.SURFACES_INI)
+        cams = self._cameras(pts, ln.closed)
+        (track_dir / "data" / "cameras.ini").write_text(PK.cameras_ini(cams))
+        lines_ac = []
+        for l2 in net.lines:
+            q = np.column_stack([l2.xy, l2.h])
+            if l2.closed:
+                q = np.vstack([q, q[:1]])
+            lines_ac.append(enu_to_ac(q))
+        PK.write_map(track_dir, lines_ac)
+        if len(files) > 1:
+            (track_dir / "models.ini").write_text(PK.models_ini([f.name for f in files]))
+
+        self.p("package", 0.5, "UI files")
+        clon, clat = self.proj.lon0, self.proj.lat0
+        place = {"country": "", "city": ""} if self.offline else geocode.reverse(clat, clon)
+        run = ("clockwise" if _signed_area(ln.xy) < 0 else "counter-clockwise") if ln.closed else "A to B"
+        length = ln.length
+        desc = (f"Generated by TrackForge from OpenStreetMap and AWS Terrain Tiles. "
+                f"{length / 1000:.2f} km {'loop' if ln.closed else 'point-to-point road'}"
+                f"{', ' + place['city'] if place.get('city') else ''}.")
+        tags = ["trackforge", "original", "real road", "circuit" if ln.closed else "point to point"]
+        (track_dir / "ui" / "ui_track.json").write_text(
+            PK.ui_track_json(req.name, desc, place.get("country"), place.get("city"), length,
+                             float(np.median(ln.hw) * 2), self.n_pits, run, clat, clon, tags),
+            encoding="utf-8")
+        PK.outline_png(lines_ac).save(track_dir / "ui" / "outline.png")
+        self._preview_png().save(track_dir / "ui" / "preview.png")
+
+        self.p("package", 0.8, "CSP config")
+        occl = [m for m in ("road_asphalt", "road_asphalt_plain", "road_shoulder", "wall_guardrail", "bldg_facade", "bldg_roof")
+                if m in self.scene.materials]
+        (track_dir / "extension" / "ext_config.ini").write_text(PK.ext_config_ini(self.terrain_materials, occl))
+        (track_dir / TRACKFORGE_MARKER).write_text(json.dumps({
+            "generator": "TrackForge", "track_id": req.track_id, "name": req.name,
+            "built": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }, indent=2))
+        self.p("package", 1.0, "Done")
+
+    def _cameras(self, pts_ac: np.ndarray, closed: bool) -> list[dict]:
+        L = float(np.linalg.norm(np.diff(pts_ac[:, [0, 2]], axis=0), axis=1).sum())
+        n = int(np.clip(L // 300, 2, 24))
+        s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(pts_ac[:, [0, 2]], axis=0), axis=1))])
+        cams = []
+        for i in range(n):
+            si = (i + 0.5) * L / n
+            k = int(np.searchsorted(s, si).clip(1, len(s) - 1))
+            p = pts_ac[k]
+            t = pts_ac[min(k + 1, len(pts_ac) - 1)] - pts_ac[k - 1]
+            t[1] = 0
+            t /= max(np.linalg.norm(t), 1e-9)
+            side = np.array([t[2], 0, -t[0]]) * (1 if i % 2 else -1)
+            cam = p + side * 14.0
+            enu = np.array([[cam[0], -cam[2]]])
+            cam[1] = float(self.model.height(enu)[0]) - self.base + 4.0
+            f = p + np.array([0, 1.0, 0]) - cam
+            f /= np.linalg.norm(f)
+            cams.append({"pos": cam, "fwd": f, "in": i / n, "out": (i + 1) / n})
+        return cams
+
+    def _preview_png(self, size=(1280, 720)) -> Image.Image:
+        """Top-down picture: satellite crop (or shaded relief) with the road on top."""
+        dom = self.domain.buffer(20)
+        x0, y0, x1, y1 = dom.bounds
+        W, H = size
+        sc = min(W / (x1 - x0), H / (y1 - y0))
+        ox = (W - (x1 - x0) * sc) / 2
+        oy = (H - (y1 - y0) * sc) / 2
+        gx, gy = np.meshgrid(np.arange(W), np.arange(H))
+        ex = (gx - ox) / sc + x0
+        ny = y1 - (gy - oy) / sc
+        if self.sat is not None:
+            lon, lat = self.proj.inv(ex.ravel(), ny.ravel())
+            px, py = self.sat.pixel_of(lon, lat)
+            hh, ww = self.sat.image.shape[:2]
+            xi = np.clip(px.astype(int), 0, ww - 1)
+            yi = np.clip(py.astype(int), 0, hh - 1)
+            rgb = self.sat.image[yi, xi].reshape(H, W, 3)
+        else:
+            z = self.model.natural_fn(np.column_stack([ex.ravel(), ny.ravel()])).reshape(H, W)
+            gy_, gx_ = np.gradient(z)
+            shade = np.clip(0.6 + (gx_ - gy_) * 0.08 * sc, 0.2, 1.0)
+            rgb = np.stack([60 * shade + 20, 95 * shade + 20, 50 * shade + 15], -1).astype(np.uint8)
+        img = Image.fromarray(rgb.astype(np.uint8), "RGB")
+        d = ImageDraw.Draw(img)
+        for ln in self.net.lines:
+            q = np.vstack([ln.xy, ln.xy[:1]]) if ln.closed else ln.xy
+            pts = list(zip(((q[:, 0] - x0) * sc + ox).tolist(), ((y1 - q[:, 1]) * sc + oy).tolist()))
+            d.line(pts, fill=(20, 20, 20), width=7, joint="curve")
+            d.line(pts, fill=(255, 122, 26), width=4, joint="curve")
+        return img
+
+
+class FlatHeightmap:
+    class _M:
+        zoom = 0
+
+    mosaic = _M()
+
+    def sample(self, lon, lat):
+        return np.zeros(np.shape(lon))
+
+
+def _signed_area(xy):
+    x, y = xy[:, 0], xy[:, 1]
+    return 0.5 * float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+
+
+def G_road_band(net: Network, extra: float):
+    geoms = []
+    for ln in net.lines:
+        q = np.vstack([ln.xy, ln.xy[:1]]) if ln.closed else ln.xy
+        geoms.append(LineString(q).buffer(float(ln.hw.max()) + extra))
+    return unary_union(geoms)
+
+
+def request_json(req: BuildRequest) -> dict:
+    return asdict(req)
