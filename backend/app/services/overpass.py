@@ -1,0 +1,110 @@
+"""Fetch drivable OSM roads from Overpass, cached on disk per fixed grid tile.
+
+Tiles are TILE_DEG x TILE_DEG degrees. A request for any bbox is served by the
+union of the tiles it touches, so repeated clicks while drawing hit the cache.
+"""
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from dataclasses import dataclass, field
+
+from ..config import CACHE_DIR, OVERPASS_URL
+from .http import session
+
+TILE_DEG = 0.02  # ~2.2 km N-S
+CACHE = CACHE_DIR / "overpass"
+CACHE.mkdir(parents=True, exist_ok=True)
+
+DRIVABLE = (
+    "motorway|trunk|primary|secondary|tertiary|unclassified|residential|"
+    "motorway_link|trunk_link|primary_link|secondary_link|tertiary_link|"
+    "living_street|service|road"
+)
+
+_tile_locks: dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+class OverpassError(RuntimeError):
+    pass
+
+
+@dataclass
+class Way:
+    id: int
+    nodes: list[int]
+    coords: list[tuple[float, float]]  # (lon, lat)
+    tags: dict = field(default_factory=dict)
+
+
+def _tile_lock(key: str) -> threading.Lock:
+    with _locks_guard:
+        return _tile_locks.setdefault(key, threading.Lock())
+
+
+def _query(bbox: tuple[float, float, float, float]) -> dict:
+    w, s, e, n = bbox
+    q = (
+        "[out:json][timeout:60];"
+        f'way["highway"~"^({DRIVABLE})$"]["area"!="yes"]({s},{w},{n},{e});'
+        "out body geom;"
+    )
+    last_err: Exception | None = None
+    for attempt in range(5):
+        try:
+            r = session.post(OVERPASS_URL, data={"data": q}, timeout=90)
+            if r.status_code in (429, 504):
+                last_err = OverpassError(f"Overpass busy (HTTP {r.status_code})")
+                time.sleep(3 + attempt * 4)
+                continue
+            r.raise_for_status()
+            return r.json()
+        except Exception as ex:  # network hiccup: retry
+            last_err = ex
+            time.sleep(1 + attempt * 2)
+    raise OverpassError(f"Overpass request failed: {last_err}")
+
+
+def _tile(ix: int, iy: int) -> list[dict]:
+    key = f"{ix}_{iy}"
+    path = CACHE / f"roads_{key}.json"
+    with _tile_lock(key):
+        if path.exists():
+            return json.loads(path.read_text("utf-8"))
+        w, s = ix * TILE_DEG, iy * TILE_DEG
+        data = _query((w, s, w + TILE_DEG, s + TILE_DEG))
+        ways = [
+            {
+                "id": el["id"],
+                "nodes": el["nodes"],
+                "tags": el.get("tags", {}),
+                "coords": [[p["lon"], p["lat"]] for p in el["geometry"]],
+            }
+            for el in data.get("elements", [])
+            if el.get("type") == "way" and el.get("geometry")
+        ]
+        path.write_text(json.dumps(ways), "utf-8")
+        return ways
+
+
+def roads_in_bbox(bbox: tuple[float, float, float, float], max_tiles: int = 64) -> list[Way]:
+    w, s, e, n = bbox
+    x0, x1 = math.floor(w / TILE_DEG), math.floor(e / TILE_DEG)
+    y0, y1 = math.floor(s / TILE_DEG), math.floor(n / TILE_DEG)
+    count = (x1 - x0 + 1) * (y1 - y0 + 1)
+    if count > max_tiles:
+        raise OverpassError(
+            f"Selection too large ({count} map tiles, max {max_tiles}). Draw a smaller area."
+        )
+    seen: dict[int, Way] = {}
+    for ix in range(x0, x1 + 1):
+        for iy in range(y0, y1 + 1):
+            for wd in _tile(ix, iy):
+                if wd["id"] not in seen:
+                    seen[wd["id"]] = Way(
+                        wd["id"], wd["nodes"], [tuple(c) for c in wd["coords"]], wd["tags"]
+                    )
+    return list(seen.values())

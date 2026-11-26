@@ -1,0 +1,177 @@
+import { useMemo, type ReactNode } from "react";
+import { useStore, type Options } from "../lib/store";
+import { areaKm2, closedPolygon, corridor, pathLengthKm, roadsLengthKm, slugify } from "../lib/geo";
+import { Icon } from "./Icon";
+
+const OPTION_LABELS: { key: keyof Options; label: string; hint: string }[] = [
+  { key: "buildings", label: "Buildings", hint: "OSM footprints, extruded" },
+  { key: "trees", label: "Trees", hint: "Scattered over forest and parks" },
+  { key: "satellite", label: "Satellite ground texture", hint: "Draped over the terrain" },
+  { key: "walls", label: "Guardrails / walls", hint: "Along the road edges" },
+];
+
+function Step({ n, title, children }: { n: string; title: string; children: ReactNode }) {
+  return (
+    <section className="step">
+      <header>
+        <span className="step-n">{n}</span>
+        <h3>{title}</h3>
+      </header>
+      <div className="step-body">{children}</div>
+    </section>
+  );
+}
+
+export default function SidePanel() {
+  const s = useStore();
+  const road = s.mode === "road";
+
+  const stats = useMemo(() => {
+    if (road) {
+      const c = corridor(s.path, s.widthM);
+      return { lengthKm: pathLengthKm(s.path), areaKm2: areaKm2(c) };
+    }
+    const poly = s.areaClosed ? closedPolygon(s.areaPoints) : null;
+    return { lengthKm: roadsLengthKm(s.areaRoads), areaKm2: areaKm2(poly) };
+  }, [road, s.path, s.widthM, s.areaClosed, s.areaPoints, s.areaRoads]);
+
+  const hasSelection = road ? s.path.length >= 2 : s.areaClosed && (s.areaRoads?.features.length ?? 0) > 0;
+  const slug = slugify(s.name);
+  const canBuild = hasSelection && slug.length > 0 && !s.snapping && !s.areaLoading;
+  const tooBig = stats.areaKm2 > 60;
+
+  const hint = road
+    ? s.waypoints.length === 0
+      ? "Click on the map to drop points along a road. The path follows the road network."
+      : s.waypoints.length === 1
+        ? "Click further along the road to add the next point."
+        : "Keep clicking to extend the road. Green marks the start, red the finish."
+    : s.areaClosed
+      ? s.areaLoading
+        ? "Loading roads inside the area…"
+        : `${s.areaRoads?.features.length ?? 0} road segments included.`
+      : s.areaPoints.length < 3
+        ? "Click to place polygon corners."
+        : "Click the first point or double-click to close the area.";
+
+  return (
+    <aside className="panel">
+      <div className="panel-scroll">
+        <Step n="01" title="Draw it">
+          <div className="seg" role="tablist">
+            <button className={road ? "on" : ""} onClick={() => s.setMode("road")}>
+              <Icon name="road" /> Road
+            </button>
+            <button className={!road ? "on" : ""} onClick={() => s.setMode("area")}>
+              <Icon name="area" /> Area
+            </button>
+          </div>
+          <p className="hint">
+            {(s.snapping || s.areaLoading) && <span className="spinner inline" />}
+            {hint}
+          </p>
+          <div className="btn-row">
+            <button className="btn" onClick={s.undo} disabled={road ? s.waypoints.length === 0 : s.areaPoints.length === 0}>
+              <Icon name="undo" /> Undo
+            </button>
+            {road && (
+              <button className="btn" onClick={s.reverse} disabled={s.waypoints.length < 2}>
+                <Icon name="swap" /> Reverse
+              </button>
+            )}
+            <button className="btn" onClick={s.clear} disabled={road ? s.waypoints.length === 0 : s.areaPoints.length === 0}>
+              <Icon name="trash" /> Clear
+            </button>
+          </div>
+          {road && (
+            <div className="slider">
+              <div className="slider-head">
+                <label htmlFor="width">Width each side of the road</label>
+                <span className="value">{s.widthM} m</span>
+              </div>
+              <input
+                id="width"
+                type="range"
+                min={50}
+                max={1000}
+                step={10}
+                value={s.widthM}
+                onChange={(e) => s.setWidth(Number(e.target.value))}
+              />
+              <div className="slider-scale"><span>50 m</span><span>1000 m</span></div>
+            </div>
+          )}
+        </Step>
+
+        <Step n="02" title="Name it">
+          <input
+            className="text"
+            value={s.name}
+            onChange={(e) => s.setName(e.target.value)}
+            placeholder="e.g. Col de Turini"
+            maxLength={60}
+          />
+          <p className="hint mono">{slug ? `content/tracks/${slug}` : "Folder id is generated from the name"}</p>
+        </Step>
+
+        <Step n="03" title="Options">
+          <div className="checks">
+            {OPTION_LABELS.map((o) => (
+              <label key={o.key} className="check">
+                <input type="checkbox" checked={s.options[o.key]} onChange={(e) => s.setOption(o.key, e.target.checked)} />
+                <span className="box"><Icon name="check" size={12} /></span>
+                <span className="check-text">
+                  <span>{o.label}</span>
+                  <small>{o.hint}</small>
+                </span>
+              </label>
+            ))}
+          </div>
+        </Step>
+
+        <Step n="04" title="Play it in">
+          <div className="games">
+            <button className="game on" aria-pressed="true">
+              <span className="game-badge">AC</span>
+              <span className="game-name">Assetto Corsa</span>
+              <span className="game-tick"><Icon name="check" size={12} /></span>
+            </button>
+            <button className="game" disabled>
+              <span className="game-badge muted">BNG</span>
+              <span className="game-name">BeamNG.drive</span>
+              <span className="tag">coming later</span>
+            </button>
+          </div>
+          <p className="hint">
+            <Icon name="info" size={13} />
+            <span>
+              Requires <strong>Custom Shaders Patch (CSP)</strong> for grass, lighting and extended track features.
+            </span>
+          </p>
+        </Step>
+      </div>
+
+      <footer className="panel-foot">
+        <div className="stats">
+          <div>
+            <span className="stat-v">{stats.areaKm2 ? stats.areaKm2.toFixed(2) : "–"}</span>
+            <span className="stat-l">km² area</span>
+          </div>
+          <div>
+            <span className="stat-v">{stats.lengthKm ? stats.lengthKm.toFixed(2) : "–"}</span>
+            <span className="stat-l">km of road</span>
+          </div>
+        </div>
+        <button
+          className="btn primary build"
+          disabled={!canBuild}
+          title={!hasSelection ? "Draw a road or area first" : !slug ? "Give your track a name" : ""}
+          onClick={() => s.showToast("The build pipeline is coming in a later phase. Your selection is ready.")}
+        >
+          Build it
+        </button>
+      </footer>
+      {tooBig && <div className="warn">Large selection: builds may be slow and the KN5 will be heavy.</div>}
+    </aside>
+  );
+}
