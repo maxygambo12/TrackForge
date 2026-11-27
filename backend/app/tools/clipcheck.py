@@ -12,7 +12,6 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parents[2]
 from app.config import BUILDS_DIR  # noqa: E402
 from app.pipeline import geometry as G  # noqa: E402
 from app.pipeline.build import BuildRequest, Builder  # noqa: E402
-from app.pipeline.meshutil import MeshBuilder  # noqa: E402
 from app.services.jobs import load_meta  # noqa: E402
 
 tid = sys.argv[1] if len(sys.argv) > 1 else "area_test"
@@ -51,10 +50,7 @@ def check(name, mb):
               f"  worst {max(0, diff.max()):.2f} m")
 
 
-road, sh, jn = MeshBuilder(), MeshBuilder(), MeshBuilder()
-for ln in b.net.lines:
-    G.build_road(ln, road, sh)
-G.build_junctions(b.net, jn)
+road, sh, jn = G.build_road_surfaces(b.net)
 check("roads", road)
 check("shoulders", sh)
 check("junctions", jn)

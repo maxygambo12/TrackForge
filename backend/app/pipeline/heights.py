@@ -32,6 +32,8 @@ SMOOTH_LEN = 20.0  # m: vertical smoothing length on ordinary road
 DECK_STIFF = 400.0  # curvature multiplier on bridges / in tunnels
 OVERLAP_W = 1e5  # roads whose pavements overlap must meet flush (visible steps otherwise)
 SLOPE_W_MAX = 5.0  # cap on the grade-limit penalty, relative to the curvature weight
+APPROACH = 250.0  # m: around a bridge/tunnel the elevation pull fades out and the road stiffens
+APPROACH_STIFF = 256.0  # curvature multiplier at a bridge/tunnel end (4x the smoothing length), fading to 1
 MAJOR = {"motorway", "trunk", "primary", "motorway_link", "trunk_link", "primary_link"}
 
 
@@ -58,6 +60,21 @@ def _components(n, a, b):
         if ri != rj:
             p[rj] = ri
     return np.array([find(i) for i in range(n)])
+
+
+def _dist_to_struct(ln) -> np.ndarray:
+    """Distance along the line from each sample to the nearest bridge/tunnel sample (inf if none)."""
+    st = ln.st()
+    s = ln.s[: len(st)]
+    k = np.nonzero(st > 0)[0]
+    if not len(k):
+        return np.full(len(st), np.inf)
+    ss = s[k]
+    j = np.clip(np.searchsorted(ss, s), 1, len(ss) - 1) if len(ss) > 1 else np.zeros(len(s), int)
+    d = np.minimum(np.abs(s - ss[j]), np.abs(s - ss[np.maximum(j - 1, 0)]))
+    if ln.closed:  # around the seam of a loop
+        d = np.minimum(d, np.minimum(ln.length - s + ss[0], s + ln.length - ss[-1]))
+    return d
 
 
 def solve_heights(lines, main=None, ground_fn=None, osm_crossings=None, max_iter=8, step=2.0) -> dict:
@@ -101,9 +118,13 @@ def solve_heights(lines, main=None, ground_fn=None, osm_crossings=None, max_iter
 
     blocks = []  # (row_idx, col_var, coef, rhs, weight) as arrays, row ids local to block
 
-    # data
+    # data: no pull on decks/in tunnels, fading in smoothly over the approaches so the change
+    # from terrain slope to deck slope becomes one long vertical curve instead of a hump at
+    # the abutment (the elevation data right at a bridge end is unreliable anyway)
     i = np.arange(N)
-    blocks.append((i, var[i], np.ones(N), z, np.where(st > 0, 1e-6, 1.0)))
+    t = np.clip(np.concatenate([_dist_to_struct(ln) for ln in lines]) / APPROACH, 0.0, 1.0)
+    away = t * t * (3 - 2 * t)  # 0 at a bridge/tunnel, 1 from APPROACH metres away
+    blocks.append((i, var[i], np.ones(N), z, np.maximum(away, 1e-6) ** 2))
     # curvature
     ta, tb, tc = [], [], []
     for li, ln in enumerate(lines):
@@ -120,7 +141,9 @@ def solve_heights(lines, main=None, ground_fn=None, osm_crossings=None, max_iter
         # Stiff only strictly inside a deck/tube: the vertical curve where it meets the road
         # sits on the approach at normal stiffness. Making the abutment stiff too forced the
         # deck slope to match the approach slope, dragging whole viaducts tens of metres off.
-        stiff = np.where((st[ta] > 0) & (st[tb] > 0) & (st[tc] > 0), DECK_STIFF, 1.0) * lam
+        # Approaches are stiffer too, so terrain-slope -> deck-slope is one long vertical curve.
+        appr = APPROACH_STIFF ** (1.0 - away[tb])  # geometric fade: smoothing length eases out evenly
+        stiff = np.where((st[ta] > 0) & (st[tb] > 0) & (st[tc] > 0), DECK_STIFF, appr) * lam
         r = np.arange(k)
         blocks.append((np.concatenate([r, r, r]), np.concatenate([var[ta], var[tb], var[tc]]),
                        np.concatenate([np.ones(k), -2 * np.ones(k), np.ones(k)]), np.zeros(k), stiff))

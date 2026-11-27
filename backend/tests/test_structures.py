@@ -113,3 +113,27 @@ def test_overture_merge_skips_overlaps():
     extra = [Building(box(0.1, 0.1, 0.9, 0.9), None, None), Building(box(5, 5, 6, 6), None, None)]
     out = merge_missing_buildings(osm, extra)
     assert len(out) == 1 and out[0].polygon.bounds == (5.0, 5.0, 6.0, 6.0)
+
+
+def test_crossroads_surface_has_no_lip():
+    """Four roads meeting at a junction on a slope: the drivable top surface (lanes, shoulders,
+    pad) must have no step a car would feel."""
+    slope = lambda xy: 0.04 * xy[:, 0] + 0.02 * xy[:, 1]  # noqa: E731
+    arms = []
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        xy = resample(np.array([[0.0, 0.0], [60.0 * dx, 60.0 * dy]]), 2.0)
+        arms.append(RoadLine(xy, slope(xy), np.full(len(xy), 3.5), kind="residential", ends=("J", f"free{dx}{dy}")))
+    for i, ln in enumerate(arms):
+        ln.lift = 0.0015 * i
+    net = Network(arms, arms[0], [(np.array([0.0, 0.0]), 0.0, 3.5 + G.SHOULDER + 0.5)])
+    road, sh, jn = G.build_road_surfaces(net)
+    top = G.MeshTop(road, sh, jn)
+    # transects every 0.5 m across the junction, sampled every 1 cm: a step (lip) keeps its
+    # size at any spacing, a fold where two roads that disagree at a corner meet does not
+    t = np.arange(-9.0, 9.0001, 0.01)
+    for c in np.arange(-9.0, 9.0001, 0.5):
+        for pts in (np.column_stack([t, np.full_like(t, c)]), np.column_stack([np.full_like(t, c), t])):
+            z = top(pts, 0.0)
+            dz = np.abs(np.diff(z))
+            ok = np.isfinite(dz)
+            assert (dz[ok] - 0.5 * 0.01).max() < 0.005  # beyond a 50 % slope: < 5 mm

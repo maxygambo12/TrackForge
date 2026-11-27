@@ -335,7 +335,23 @@ def road_mode_with_side_roads(path_lonlat, ways: list[Way], proj: LocalProjectio
     solve_heights(lines, main, ground_fn=lambda q: _sample_h(hm, proj, q),
                   osm_crossings=_crossing_lines(ways, proj) if structures and not side else None)
     jspecs = [(pt, rad, [(li + 1, sd) for li, sd in mem]) for pt, rad, mem in jspecs]
-    return Network(lines, main, _junctions(lines, jspecs))
+    return Network(lines, main, _junctions(lines, jspecs) + _main_join_pads(side))
+
+
+def _main_join_pads(side: list[RoadLine], back: float = 1.0):
+    """A pad where each side road meets the main road. The side road stops on the main road's
+    shoulder; the pad covers that strip and the corners. Its centre sits `back` m up the side
+    road so it reaches over the main road's edge line but not out to its centre line."""
+    out = []
+    for ln in side:
+        for sd, key in enumerate(ln.ends):
+            if not str(key).startswith("main") or ln.length < 2 * back:
+                continue
+            s = back if sd == 0 else ln.length - back
+            pt = np.array([np.interp(s, ln.s[: len(ln.xy)], ln.xy[:, 0]), np.interp(s, ln.s[: len(ln.xy)], ln.xy[:, 1])])
+            h = float(np.interp(s, ln.s[: len(ln.h)], ln.h))
+            out.append((pt, h, float(ln.hw.max()) + SHOULDER))
+    return out
 
 
 def _junctions(lines, jspecs):
@@ -449,7 +465,7 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
     # Tiny per-class lifts so overlapping ribbons at junctions don't z-fight.
     order = sorted(range(len(lines)), key=lambda i: (PRIORITY.get(lines[i].kind.replace("_link", ""), 0), i))
     for rank, i in enumerate(order):
-        lines[i].lift = 0.004 * (rank % 5)
+        lines[i].lift = LANE_LIFT * (rank % 4)  # at most 4.5 mm: a car feels bigger steps
 
     # Junctions (shared OSM nodes): the solver makes their ends one variable.
     ends: dict = {}
@@ -463,7 +479,7 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
             continue
         li, side = members[0]
         pt = lines[li].xy[0 if side == 0 else -1]
-        rad = max(lines[l].hw[0 if s == 0 else -1] for l, s in members) + 1.0
+        rad = max(lines[l].hw[0 if s == 0 else -1] for l, s in members) + SHOULDER + 0.5  # cover shoulders too
         jspecs.append((pt.copy(), rad, members))
     return lines, jspecs
 
@@ -527,7 +543,13 @@ def _longest_chain(lines: list[RoadLine]) -> RoadLine:
     return m if m.length >= best_line.length else best_line
 
 
-PAD_LIFT = 0.02  # junction pads sit just above the ribbons they cover
+SHOULDER = 1.5  # m each side, beyond the paved lanes
+SHOULDER_DROP = 0.04  # shoulders fall this much from the lane edge to their outer edge
+LANE_LIFT = 0.0015  # per-rank lift between overlapping ribbons (stops z-fighting)
+# Junction pads rise out of the road: the rim sits just under the surface it covers (lane or
+# shoulder) and the centre just above every ribbon, so the drivable top surface has no lip.
+PAD_RIM_SINK = 0.005
+PAD_CENTRE_LIFT = 0.012
 
 
 def _line_samples(net: Network, step: float = 1.0, skip_structures: bool = False) -> np.ndarray:
@@ -551,32 +573,236 @@ def _line_samples(net: Network, step: float = 1.0, skip_structures: bool = False
     return np.vstack(out) if out else np.zeros((0, 6))
 
 
-def junction_pads(net: Network, segs: int = 24):
+def junction_pads(net: Network, segs: int = 64, top_fn=None):
     """Junction pads that follow the roads meeting there (not flat discs).
 
-    Returns a list of (centre_xy, centre_h, rim_xy (segs,2), rim_h (segs,)). Each rim point
-    takes the surface height of the road ribbon nearest to it, so on a slope the pad tilts
-    with the roads instead of digging into them or floating above them.
+    Returns a list of (centre_xy, centre_h, rim_xy (segs,2), rim_h (segs,)). Where a rim point
+    lies on a lane or shoulder it sits PAD_RIM_SINK under that surface; the centre sits
+    PAD_CENTRE_LIFT above the junction. The pad therefore rises out of the road with no edge
+    to drive over, and tilts with the roads on a slope. Rim points over open ground (corners
+    between roads) take the height of the nearest road.
+
+    top_fn(pts, ref_h) -> drivable surface height (NaN off-road): the finished road meshes,
+    once they exist. Without it the ribbons are modelled (good enough for shaping terrain);
+    with it the result replaces the cached pads.
     """
-    if getattr(net, "_pads", None) is not None:
+    if top_fn is None and getattr(net, "_pads", None) is not None:
         return net._pads
     pads = []
-    samples = _line_samples(net, 0.5)
-    tree = cKDTree(samples[:, :2]) if len(samples) else None
+    surf = road_surface(net)
     for xy, hgt, rad in net.junctions:
         ang = np.linspace(0, 2 * math.pi, segs, endpoint=False)
         rim = np.column_stack([xy[0] + rad * np.cos(ang), xy[1] + rad * np.sin(ang)])
-        if tree is not None:
-            _, idx = tree.query(rim)
-            rim_h = samples[idx, 2]
-            # never let the rim drift far from the junction height (corners between roads)
-            rim_h = np.clip(rim_h, hgt - 0.12 * rad, hgt + 0.12 * rad)
+        if len(surf.samples):
+            _, idx = surf.tree.query(rim)
+            # over open ground: nearest road's height, never far from the junction's
+            rim_h = np.clip(surf.samples[idx, 2], hgt - 0.12 * rad, hgt + 0.12 * rad)
+            top = (top_fn or surf.top)(rim, np.full(segs, hgt))
+            ok = np.isfinite(top)
+            rim_h[ok] = np.clip(top[ok], hgt - 0.12 * rad, hgt + 0.12 * rad) - PAD_RIM_SINK
+            if ok.any() and not ok.all():
+                # open-ground stretches of rim blend between the road-covered points either
+                # side (going round the circle), so the pad edge stays smooth there
+                k = np.nonzero(ok)[0]
+                ang_k = np.concatenate([k - segs, k, k + segs])
+                rim_h[~ok] = np.interp(np.nonzero(~ok)[0], ang_k, np.tile(rim_h[k], 3))
+            # the rim edges between points must stay under any road they pass over too: probe
+            # along each edge and lower both its ends below what's there
+            nxt = np.roll(rim, -1, axis=0)
+            fr = np.array([0.25, 0.5, 0.75])
+            probe = (rim[:, None, :] * (1 - fr)[None, :, None] + nxt[:, None, :] * fr[None, :, None]).reshape(-1, 2)
+            under = (top_fn or surf.top)(probe, np.full(len(probe), hgt)).reshape(segs, len(fr))
+            cap = np.where(np.isfinite(under), under, np.inf).min(axis=1) - PAD_RIM_SINK
+            has = np.isfinite(cap)
+            rim_h[has] = np.minimum(rim_h[has], cap[has])
+            nh = np.roll(has, 1)
+            rim_h[nh] = np.minimum(rim_h[nh], np.roll(cap, 1)[nh])
         else:
             rim_h = np.full(segs, hgt)
-        centre_h = float(np.mean(rim_h) * 0.5 + hgt * 0.5)
-        pads.append((np.asarray(xy, float), centre_h + PAD_LIFT, rim, rim_h + PAD_LIFT))
+        pads.append((np.asarray(xy, float), float(hgt) + PAD_CENTRE_LIFT, rim, rim_h))
+    # Pads of nearby junctions overlap: tuck each rim under the other pads too (a few passes,
+    # since lowering one rim lowers that pad's surface under its neighbours' rims).
+    if len(pads) > 1:
+        centres = np.array([p[0] for p in pads])
+        rads = np.array([np.linalg.norm(p[2][0] - p[0]) for p in pads])
+        ctree = cKDTree(centres)
+        for _ in range(3):
+            for i, (c, ch, rim, rh) in enumerate(pads):
+                for j in ctree.query_ball_point(c, rads[i] + rads.max()):
+                    if j == i:
+                        continue
+                    # + one rim chord: the edge from a point inside to its neighbour just
+                    # outside crosses the other pad too
+                    chord = 2 * math.pi * rads[i] / len(rim)
+                    inside = np.linalg.norm(rim - centres[j], axis=1) < rads[j] + chord
+                    if inside.any():
+                        other = pad_height(pads[j], rim[inside]) - PAD_RIM_SINK
+                        rh[inside] = np.minimum(rh[inside], other)
     net._pads = pads
     return pads
+
+
+class RoadSurface:
+    """Height of the drivable ribbons (lanes + sloping shoulders) at arbitrary points.
+
+    Built from centreline samples carrying their tangent and grade, so the cross-section
+    through a point is evaluated exactly even on a slope. Shoulders are modelled tucked
+    under the roads they overlap, as build_roads will build them.
+    """
+
+    # sample columns
+    X, Y, Z, HW, LID, TX, TY, GRADE, ST, LEN, ZL, ZR = range(12)
+
+    def __init__(self, net: Network, step: float = 0.5):
+        self.step = step
+        rows, self.ranges = [], []
+        for li, ln in enumerate(net.lines):
+            n = max(2, int(ln.length / step) + 1)
+            t = np.linspace(0, ln.length, n)
+            xy = np.vstack([ln.xy, ln.xy[:1]]) if ln.closed else ln.xy
+            h = np.concatenate([ln.h, ln.h[:1]]) if ln.closed else ln.h
+            hw = np.concatenate([ln.hw, ln.hw[:1]]) if ln.closed else ln.hw
+            x, y = np.interp(t, ln.s, xy[:, 0]), np.interp(t, ln.s, xy[:, 1])
+            z = np.interp(t, ln.s, h) + ln.lift
+            tx, ty = np.gradient(x), np.gradient(y)
+            norm = np.maximum(np.hypot(tx, ty), 1e-9)
+            grade = np.gradient(z) / np.maximum(np.gradient(t), 1e-9)
+            # length of an open line (where its ribbon stops); closed loops never stop
+            length = np.full(n, np.inf if ln.closed else ln.length)
+            start = self.ranges[-1][1] if self.ranges else 0
+            self.ranges.append((start, start + n, t))
+            rows.append(np.column_stack([x, y, z, np.interp(t, ln.s, hw), np.full(n, float(li)),
+                                         tx / norm, ty / norm, grade, t, length,
+                                         z - SHOULDER_DROP, z - SHOULDER_DROP]))
+        self.samples = np.vstack(rows) if rows else np.zeros((0, 12))
+        self.tree = cKDTree(self.samples[:, :2]) if len(self.samples) else None
+        self.reach = float(self.samples[:, self.HW].max()) + SHOULDER if len(self.samples) else 0.0
+        self._others: dict = {}
+        if len(net.lines) > 1:
+            self._tuck_shoulders(net)
+
+    def near_others(self, li: int, pts: np.ndarray, extra: float = 0.5, k: int = 8) -> np.ndarray:
+        """Mask of pts (belonging to line li) lying on another road's lanes/shoulders, give or
+        take `extra` m. Cheap: roads only overlap where they come close, so everything else
+        can skip the surface queries."""
+        if li not in self._others:
+            a, b, _ = self.ranges[li]
+            own = self.samples[a:b:4]
+            near = self.tree.query_ball_point(own[:, :2], float(own[:, self.HW].max()) + SHOULDER + self.reach + 2.0)
+            idx = np.unique(np.concatenate([np.asarray(n, int) for n in near])) if len(near) else np.zeros(0, int)
+            idx = idx[self.samples[idx, self.LID] != li]
+            self._others[li] = (cKDTree(self.samples[idx, :2]), self.samples[idx, self.HW]) if len(idx) else None
+        other = self._others[li]
+        if other is None or not len(pts):
+            return np.zeros(len(pts), bool)
+        tree, hw = other
+        k = min(k, len(hw))
+        d, i = tree.query(pts, k=k, distance_upper_bound=self.reach + extra)
+        d, i = d.reshape(len(pts), k), i.reshape(len(pts), k)
+        ok = np.isfinite(d)
+        return (ok & (d <= np.where(ok, hw[np.where(ok, i, 0)], 0.0) + SHOULDER + extra)).any(axis=1)
+
+    def _tuck_shoulders(self, net: Network, passes: int = 2):
+        """Model each shoulder's outer edge as it will be built: tucked under the other roads
+        (as tucked themselves; hence a couple of passes). Only where another road comes close
+        enough to overlap; elsewhere the nominal slope stands."""
+        S = self.samples
+        L = np.column_stack([-S[:, self.TY], S[:, self.TX]]) * (S[:, self.HW] + SHOULDER)[:, None]
+        for col, sign in ((self.ZL, 1.0), (self.ZR, -1.0)):
+            outer = S[:, :2] + sign * L
+            cand = np.concatenate([np.arange(a, b)[self.near_others(li, outer[a:b])]
+                                   for li, (a, b, _) in enumerate(self.ranges)])
+            for _ in range(passes):
+                S[cand, col] = self.tuck(outer[cand], S[cand, col], S[cand, self.LID])
+
+    def top(self, pts: np.ndarray, ref_h: np.ndarray, exclude=None, tol: float = 1.5,
+            beyond: float = 0.0, k: int = 128, chunk: int = 2048) -> np.ndarray:
+        """Highest ribbon surface at each point (NaN where no ribbon covers it). Only roads
+        within `tol` m of ref_h count (not a bridge overhead); `exclude` skips a line (one id,
+        or one per point). beyond > 0 also counts points up to that far past a shoulder,
+        continuing its slope."""
+        pts = np.asarray(pts, float).reshape(-1, 2)
+        ref_h = np.broadcast_to(np.asarray(ref_h, float), (len(pts),))
+        excl = None if exclude is None else np.broadcast_to(np.asarray(exclude, float), (len(pts),))
+        if len(pts) > chunk:
+            return np.concatenate([self.top(pts[i:i + chunk], ref_h[i:i + chunk],
+                                            None if excl is None else excl[i:i + chunk], tol, beyond, k, chunk)
+                                   for i in range(0, len(pts), chunk)])
+        out = np.full(len(pts), np.nan)
+        if self.tree is None or not len(pts):
+            return out
+        S = self.samples
+        k = min(k, len(S))
+        dist, idx = self.tree.query(pts, k=k, distance_upper_bound=self.reach + beyond + 1e-6)
+        dist, idx = dist.reshape(len(pts), k), idx.reshape(len(pts), k)
+        valid = np.isfinite(dist)
+        q = S[np.where(valid, idx, 0)]  # (m, k, 12)
+        off = pts[:, None, :] - q[..., :2]
+        along = off[..., 0] * q[..., self.TX] + off[..., 1] * q[..., self.TY]
+        side = off[..., 1] * q[..., self.TX] - off[..., 0] * q[..., self.TY]  # >0: left
+        lat = np.abs(side)
+        hw = q[..., self.HW]
+        lane = q[..., self.Z] + q[..., self.GRADE] * along
+        zout = np.where(side > 0, q[..., self.ZL], q[..., self.ZR]) - q[..., self.Z]  # outer edge drop
+        z = lane + np.where(lat > hw, zout * (lat - hw) / SHOULDER, 0.0)
+        # A sample speaks for points beside it; the band widens with distance so the outside
+        # of a bend has no gaps between neighbouring samples. Strictly within the line's
+        # length only: two roads ending at the same junction must not cover each other there.
+        half = 0.5 * self.step + 0.3 * lat + 1e-6
+        station = q[..., self.ST] + along
+        ok = (valid & (np.abs(along) <= half) & (lat <= hw + SHOULDER + beyond)
+              & ((station > 1e-3) | ~np.isfinite(q[..., self.LEN]))
+              & (station < q[..., self.LEN] - 1e-3)
+              & (np.abs(q[..., self.Z] - ref_h.reshape(-1, 1)) < tol))
+        if excl is not None:
+            ok &= q[..., self.LID] != excl.reshape(-1, 1)
+        zz = np.where(ok, z, -np.inf).max(axis=1)
+        out[np.isfinite(zz)] = zz[np.isfinite(zz)]
+        return out
+
+
+    def tuck(self, pts: np.ndarray, z: np.ndarray, own, gap: float = 0.005) -> np.ndarray:
+        """Lower free-edge points (z at pts, belonging to line `own`) to just under any other
+        road surface there, so no edge stands above a surface a car can drive on."""
+        top = self.top(pts, z, exclude=own)
+        under = np.isfinite(top) & (z > top - gap)
+        return np.where(under, top - gap, z)
+
+    def tuck_edge(self, pts: np.ndarray, z: np.ndarray, own: int, gap: float = 0.005,
+                  fr=(0.25, 0.5, 0.75), passes: int = 2) -> np.ndarray:
+        """tuck() for an edge polyline: also probes along each segment, so where the segment
+        passes over another road (its end vertices may both be off it) the edge stays under.
+        Only as much as needed at each probe: no over-lowering that would fold the surface."""
+        z = np.asarray(z, float).copy()
+        if len(pts) < 2:
+            return self.tuck(pts, z, own, gap)
+        near = self.near_others(own, pts, extra=1.5)  # the vertex, or its segment, may overlap
+        if not near.any():
+            return z
+        z[near] = self.tuck(pts[near], z[near], own, gap)
+        f = np.asarray(fr)
+        seg = np.nonzero(near[:-1] | near[1:])[0]
+        a, b = pts[seg], pts[seg + 1]
+        probe = (a[:, None, :] * (1 - f)[None, :, None] + b[:, None, :] * f[None, :, None]).reshape(-1, 2)
+        for _ in range(passes):
+            zp = (z[seg, None] * (1 - f)[None, :] + z[seg + 1, None] * f[None, :]).reshape(-1)
+            top = self.top(probe, zp, exclude=own)
+            over = np.where(np.isfinite(top), zp - (top - gap), 0.0).reshape(-1, len(f)).max(axis=1)
+            over = np.maximum(over, 0.0)
+            if not over.any():
+                break
+            drop = np.zeros(len(z))
+            np.maximum.at(drop, seg, over)
+            np.maximum.at(drop, seg + 1, over)
+            z = z - drop
+        return z
+
+
+def road_surface(net: Network) -> RoadSurface:
+    """The network's RoadSurface (built once; the network is final by the time it's asked)."""
+    if getattr(net, "_surface", None) is None:
+        net._surface = RoadSurface(net)
+    return net._surface
 
 
 def pad_height(pad, pts: np.ndarray) -> np.ndarray:
@@ -608,7 +834,7 @@ def road_samples(net: Network, step: float = 1.0):
         pts = np.column_stack([gx.ravel(), gy.ravel()])
         pts = pts[np.linalg.norm(pts, axis=1) <= rad] + c
         if len(pts):
-            out.append(np.column_stack([pts, pad_height(pad, pts) - PAD_LIFT, np.full(len(pts), 0.6),
+            out.append(np.column_stack([pts, pad_height(pad, pts), np.full(len(pts), 0.6),
                                         np.full(len(pts), 1e6 + pi), np.zeros(len(pts))]))
     return np.vstack(out)
 

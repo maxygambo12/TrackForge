@@ -11,10 +11,9 @@ from shapely.geometry import Polygon
 from shapely.geometry.polygon import orient
 
 from .meshutil import MeshBuilder, fix_folds, strip_indices, tangents
-from .network import Network, RoadLine
+from .network import SHOULDER, SHOULDER_DROP, Network, RoadLine  # noqa: F401
 from .textures import ROAD_TEX_LENGTH_M
 
-SHOULDER = 1.5  # m each side, beyond the paved lanes
 BLEND = 20.0  # m over which terrain eases back to natural ground
 UNDER = 0.40  # terrain sits this far below the road surface
 
@@ -128,25 +127,169 @@ def road_edges(ln: RoadLine):
     return xy, h, hw, T, s, le, re, lo, ro
 
 
-def build_road(ln: RoadLine, road: MeshBuilder, shoulder: MeshBuilder):
+def build_road_surfaces(net: Network):
+    """Road, shoulder and junction-pad meshes that join without lips or steps.
+
+    1. ribbons, with shoulder outer edges tucked under other roads they overlap;
+    2. junction pads fitted just under those finished meshes;
+    3. ribbons again, with the ends that meet a junction or the main road tucked under the
+       pad / road there (ends lie inside pads, not on their rims, so step 2 stays valid).
+    Returns (road, shoulder, junction) MeshBuilders.
+    """
+    from .network import junction_pads
+
+    road, sh, jn = MeshBuilder(), MeshBuilder(), MeshBuilder()
+    cache: dict = {}  # shoulder tucks from pass 1, reused in pass 3
+    build_roads(net, road, sh, cache=cache)
+    if not net.junctions:
+        return road, sh, jn
+    pads = junction_pads(net, top_fn=MeshTop(road, sh))
+    C = np.array([p[0] for p in pads])
+    CH = np.array([p[1] for p in pads])
+    RIM = np.array([p[3] for p in pads])  # (P, segs) rim heights
+    RAD = np.array([np.linalg.norm(p[2][0] - p[0]) for p in pads])
+    segs = RIM.shape[1]
+    ptree = cKDTree(C)
+
+    def pads_top(pts, ref_h, frac=1.0, k=6, tol=1.5):
+        """Highest pad surface at points within frac x radius of a pad centre and within tol m
+        of ref_h (not a pad on another level); -inf elsewhere."""
+        pts = np.asarray(pts, float).reshape(-1, 2)
+        ref_h = np.broadcast_to(np.asarray(ref_h, float), (len(pts),))
+        out = np.full(len(pts), -np.inf)
+        if not len(pts):
+            return out
+        k = min(k, len(C))
+        dist, idx = ptree.query(pts, k=k, distance_upper_bound=float(RAD.max()))
+        dist, idx = dist.reshape(len(pts), k), idx.reshape(len(pts), k)
+        for col in range(k):
+            ok = np.isfinite(dist[:, col])
+            if not ok.any():
+                continue
+            j = idx[ok, col]
+            d = pts[ok] - C[j]
+            r = np.linalg.norm(d, axis=1)
+            inside = r < frac * RAD[j]
+            a = (np.arctan2(d[:, 1], d[:, 0]) % (2 * math.pi)) / (2 * math.pi) * segs
+            i0 = np.floor(a).astype(int) % segs
+            f = a - np.floor(a)
+            edge = RIM[j, i0] * (1 - f) + RIM[j, (i0 + 1) % segs] * f
+            t = np.clip(r / RAD[j], 0, 1)
+            z = CH[j] * (1 - t) + edge * t
+            z = np.where(inside & (np.abs(z - ref_h[ok]) < tol), z, -np.inf)
+            sub = out[ok]
+            out[ok] = np.maximum(sub, z)
+        return out
+
+    road, sh = MeshBuilder(), MeshBuilder()
+    build_roads(net, road, sh, pads_top=pads_top, cache=cache)
+    build_junctions(net, jn)
+    return road, sh, jn
+
+
+def build_roads(net: Network, road: MeshBuilder, shoulder: MeshBuilder, pads_top=None, gap: float = 0.005,
+                cache: dict | None = None):
+    """Every road ribbon, with shoulder outer edges tucked under other roads they overlap.
+
+    pads_top(pts) -> pad surface height (-inf off pads): when given, ribbon ends that meet a
+    junction or the main road are also tucked under the pad / other road there.
+    """
+    from .network import road_surface
+
+    surf = road_surface(net) if len(net.lines) > 1 else None
+    if surf is not None:  # finer sections where roads meet, so tucked edges follow closely
+        ends = np.array([p for ln in net.lines if not ln.closed for p in (ln.xy[0], ln.xy[-1])])
+        etree = cKDTree(ends) if len(ends) else None
+    for li, ln in enumerate(net.lines):
+        if surf is not None and etree is not None:
+            ln = densify_near(ln, etree)
+        tuck = None
+        if surf is not None:
+            def tuck(pts, z, li=li):  # under other roads (cached per edge), and the pads' inner part
+                key = (li, round(float(pts[0, 0]), 3), round(float(pts[0, 1]), 3), len(pts))
+                if cache is not None and key in cache:
+                    z = cache[key]
+                else:
+                    z = surf.tuck_edge(pts, z, li)
+                    if cache is not None:
+                        cache[key] = z
+                if pads_top is not None:
+                    p = pads_top(pts, z, frac=0.8)
+                    z = np.where(np.isfinite(p) & (z > p - gap), p - gap, z)
+                return z
+        end_tuck = None
+        if surf is not None and pads_top is not None and not ln.closed:
+            def end_tuck(pts, z, li=li):
+                other = np.fmax(surf.top(pts, z, exclude=li), pads_top(pts, z))
+                return np.where(np.isfinite(other) & (z > other - gap), other - gap, z)
+        joined = tuple(k is not None and not str(k).startswith("free") for k in ln.ends)
+        build_road(ln, road, shoulder, tuck=tuck, end_tuck=end_tuck, joined=joined)
+
+
+JOIN_ZONE = 20.0  # m around road ends (junctions, joins) built with finer sections
+JOIN_STEP = 1.0  # m section length there
+
+
+def densify_near(ln: RoadLine, etree, zone: float = JOIN_ZONE, step: float = JOIN_STEP) -> RoadLine:
+    """Copy of ln with sections every `step` m wherever it is within `zone` m of a road end."""
+    import dataclasses
+
+    xy = np.vstack([ln.xy, ln.xy[:1]]) if ln.closed else ln.xy
+    s = ln.s[: len(xy)]
+    near = etree.query(xy)[0] < zone
+    if not near.any():
+        return ln
+    fine = [s]
+    for a, b in _runs(near):
+        lo, hi = s[max(a - 1, 0)], s[min(b, len(s) - 1)]
+        fine.append(np.arange(lo, hi, step))
+    t = np.unique(np.concatenate(fine))
+    if ln.closed:
+        t = t[t < ln.length - 1e-6]
+    else:
+        t = t[t <= ln.length + 1e-9]
+    h = np.concatenate([ln.h, ln.h[:1]]) if ln.closed else ln.h
+    hw = np.concatenate([ln.hw, ln.hw[:1]]) if ln.closed else ln.hw
+    new_xy = np.column_stack([np.interp(t, s, xy[:, 0]), np.interp(t, s, xy[:, 1])])
+    st = None
+    if ln.struct is not None:
+        sc = np.concatenate([ln.struct, ln.struct[:1]]) if ln.closed else ln.struct
+        st = sc[np.clip(np.searchsorted(s, t, side="right") - 1, 0, len(sc) - 1)].astype(np.int8)
+    return dataclasses.replace(ln, xy=new_xy, h=np.interp(t, s, h), hw=np.interp(t, s, hw), struct=st, h_dem=None)
+
+
+def build_road(ln: RoadLine, road: MeshBuilder, shoulder: MeshBuilder, tuck=None, end_tuck=None,
+               joined=(False, False)):
+    """tuck(pts, z) -> z: optional lowering of the shoulders' free outer edges.
+    end_tuck(pts, z) -> z: optional lowering of the end cross-sections flagged in `joined`."""
     xy, h, hw, T, s, le, re, lo, ro = road_edges(ln)
     n = len(xy)
+    ends = [r for r, j in ((0, joined[0]), (n - 1, joined[1])) if j] if end_tuck is not None else []
     v = s / ROAD_TEX_LENGTH_M
     # lanes: columns [left, right]
     pos = np.empty((n, 2, 3))
     pos[:, 0, :2], pos[:, 1, :2] = le, re
     pos[:, :, 2] = h[:, None]
+    for r in ends:
+        pos[r, :, 2] = end_tuck(pos[r, :, :2], pos[r, :, 2])
     uv = np.empty((n, 2, 2))
     uv[:, 0, 0], uv[:, 1, 0] = 0.0, 1.0
     uv[:, :, 1] = v[:, None]
     up = np.tile([0.0, 0.0, 1.0], (n * 2, 1))
     road.add(pos.reshape(-1, 3), uv.reshape(-1, 2), strip_indices(n, 2), up)
     # shoulders: [outer-left, left] and [right, outer-right]
-    for cols in ((lo, le, -0.04, 0.0), (re, ro, 0.0, -0.04)):
+    for cols in ((lo, le, -SHOULDER_DROP, 0.0), (re, ro, 0.0, -SHOULDER_DROP)):
         a, b, za, zb = cols
         p = np.empty((n, 2, 3))
         p[:, 0, :2], p[:, 1, :2] = a, b
         p[:, 0, 2], p[:, 1, 2] = h + za, h + zb
+        if tuck is not None:
+            outer = 0 if za < 0 else 1
+            p[:, outer, 2] = tuck(p[:, outer, :2], p[:, outer, 2])
+        for r in ends:  # inner edge = lane edge: keep it matching the (tucked) lane vertex
+            inner = 1 if za < 0 else 0
+            p[r, inner, 2] = pos[r, 0 if za < 0 else 1, 2]
+            p[r, 1 - inner, 2] = min(p[r, 1 - inner, 2], end_tuck(p[r, 1 - inner, :2][None], p[r, 1 - inner, 2:3])[0])
         q = np.empty((n, 2, 2))
         q[:, 0, 0], q[:, 1, 0] = 0.0, 1.0
         q[:, :, 1] = (s / 6.0)[:, None]
@@ -317,11 +460,58 @@ def orient_tris(pos, tris, want):
     return tris
 
 
-def build_junctions(net: Network, mb: MeshBuilder):
-    """Junction pads that tilt with the roads meeting there (see network.junction_pads)."""
+class MeshTop:
+    """Highest point of a set of triangle meshes at query points (NaN where none covers)."""
+
+    def __init__(self, *meshes: MeshBuilder):
+        tris = []
+        for mb in meshes:
+            pos, _, _, idx = mb.arrays()
+            if len(idx):
+                tris.append(pos[idx])
+        self.T = np.concatenate(tris) if tris else np.zeros((0, 3, 3))
+        cen = self.T[:, :, :2].mean(1)
+        self.ext = float(np.linalg.norm(self.T[:, :, :2] - cen[:, None], axis=2).max()) if len(self.T) else 0.0
+        self.tree = cKDTree(cen) if len(self.T) else None
+
+    def __call__(self, pts, ref_h, tol: float = 1.5, k: int = 128, chunk: int = 2048):
+        pts = np.asarray(pts, float).reshape(-1, 2)
+        ref_h = np.broadcast_to(np.asarray(ref_h, float), (len(pts),))
+        out = np.full(len(pts), np.nan)
+        if self.tree is None:
+            return out
+        k = min(k, len(self.T))
+        for a in range(0, len(pts), chunk):
+            p, rh = pts[a:a + chunk], ref_h[a:a + chunk]
+            dist, idx = self.tree.query(p, k=k, distance_upper_bound=self.ext + 1e-6)
+            dist, idx = dist.reshape(len(p), k), idx.reshape(len(p), k)
+            valid = np.isfinite(dist)
+            tri = self.T[np.where(valid, idx, 0)]  # (m, k, 3, 3)
+            a0, v0, v1 = tri[..., 0, :2], tri[..., 1, :2] - tri[..., 0, :2], tri[..., 2, :2] - tri[..., 0, :2]
+            den = v0[..., 0] * v1[..., 1] - v1[..., 0] * v0[..., 1]
+            d = p[:, None, :] - a0
+            with np.errstate(divide="ignore", invalid="ignore"):
+                u = (d[..., 0] * v1[..., 1] - v1[..., 0] * d[..., 1]) / den
+                v = (v0[..., 0] * d[..., 1] - d[..., 0] * v0[..., 1]) / den
+            z = tri[..., 0, 2] + u * (tri[..., 1, 2] - tri[..., 0, 2]) + v * (tri[..., 2, 2] - tri[..., 0, 2])
+            ok = valid & (np.abs(den) > 1e-12) & (u >= -1e-6) & (v >= -1e-6) & (u + v <= 1 + 1e-6) \
+                & (np.abs(z - rh[:, None]) < tol)
+            zz = np.where(ok, z, -np.inf).max(axis=1)
+            fin = np.isfinite(zz)
+            out[a:a + chunk][fin] = zz[fin]
+        return out
+
+
+def build_junctions(net: Network, mb: MeshBuilder, ribbons: tuple = ()):
+    """Junction pads that tilt with the roads meeting there (see network.junction_pads).
+
+    ribbons: the finished road / shoulder MeshBuilders. With them the pad rims are fitted
+    just under the actual meshes, so the drivable surface has no lip at the pad edge.
+    """
     from .network import junction_pads
 
-    for c, ch, rim, rh in junction_pads(net):
+    top_fn = MeshTop(*ribbons) if ribbons else None
+    for c, ch, rim, rh in junction_pads(net, top_fn=top_fn):
         segs = len(rim)
         pts = np.vstack([c[None, :], rim])
         pos = np.column_stack([pts, np.concatenate([[ch], rh])])

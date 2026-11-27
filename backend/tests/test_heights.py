@@ -61,3 +61,16 @@ def test_grade_limit_pulls_to_the_limit_not_flat():
     g = _grade(ln)
     assert g.max() <= 0.16
     assert np.median(g) > 0.12  # still climbs; not flattened
+
+
+def test_short_bridge_in_a_valley_gets_long_vertical_curves():
+    # 50 m bridge at the bottom of a V valley (8 % slopes either side)
+    def dem(xy):
+        return 0.08 * np.abs(xy[:, 0]) - 6.0 * (np.abs(xy[:, 0]) < 25)
+    ln = _line(-400, 400, dem=dem, struct=lambda xy: (np.abs(xy[:, 0]) < 25).astype(np.int8))
+    solve_heights([ln], ln)
+    s, h = ln.s[: len(ln.h)], ln.h
+    k = 5  # curvature over 10 m baselines
+    kap = np.abs(h[2 * k:] - 2 * h[k:-k] + h[:-2 * k]) / ((s[2 * k:] - s[k:-k]) * (s[k:-k] - s[:-2 * k]))
+    near = np.abs(ln.xy[k:-k, 0]) < 100
+    assert 1.0 / kap[near].max() > 1000.0  # sag radius > 1 km: no bump at the bridge ends

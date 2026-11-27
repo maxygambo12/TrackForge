@@ -261,16 +261,12 @@ class Builder:
         self.material("road_asphalt", "asphalt.dds", TX.asphalt(), ksAmbient=0.4, ksDiffuse=0.45)
         self.material("road_asphalt_plain", "asphalt_plain.dds", TX.asphalt(center_line=False), ksAmbient=0.4, ksDiffuse=0.45)
         self.material("road_shoulder", "shoulder.dds", TX.shoulder(), ksAmbient=0.4, ksDiffuse=0.45)
-        road_mb, sh_mb = MeshBuilder(), MeshBuilder()
-        for ln in net.lines:
-            G.build_road(ln, road_mb, sh_mb)
+        road_mb, sh_mb, j_mb = G.build_road_surfaces(net)
         pos, uv, nrm, idx = road_mb.arrays()
         self.add_mesh("1ROAD_surface", "road_asphalt", pos, uv, idx, nrm, cast_shadows=False)
         pos, uv, nrm, idx = sh_mb.arrays()
         self.add_mesh("1ROAD_shoulder", "road_shoulder", pos, uv, idx, nrm, cast_shadows=False)
-        if net.junctions:
-            j_mb = MeshBuilder()
-            G.build_junctions(net, j_mb)
+        if not j_mb.empty():
             pos, uv, nrm, idx = j_mb.arrays()
             self.add_mesh("1ROAD_junction", "road_asphalt_plain", pos, uv, idx, nrm, cast_shadows=False)
         if opt.bridges and any(ln.struct is not None and ln.struct.any() for ln in net.lines):

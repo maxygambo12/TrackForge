@@ -19,7 +19,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from app.config import BUILDS_DIR  # noqa: E402
 from app.pipeline import geometry as G  # noqa: E402
 from app.pipeline.build import BuildRequest, Builder  # noqa: E402
-from app.pipeline.meshutil import MeshBuilder  # noqa: E402
 from app.services.jobs import load_meta  # noqa: E402
 
 
@@ -139,10 +138,7 @@ def main(argv=None):
     pts2d, _, _ = G.terrain_points(b.domain, net, b.model)
     tpos, _ = G.terrain_mesh(b.domain, pts2d, b.model)
     terrain = LinearNDInterpolator(tpos[:, :2], tpos[:, 2])
-    road, sh, jn = MeshBuilder(), MeshBuilder(), MeshBuilder()
-    for ln in net.lines:
-        G.build_road(ln, road, sh)
-    G.build_junctions(net, jn)
+    road, sh, jn = G.build_road_surfaces(net)
     st_tree = cKDTree(S[:, :2])
     for name, mb in (("roads", road), ("shoulders", sh), ("junctions", jn)):
         pos, _, _, idx = mb.arrays()
