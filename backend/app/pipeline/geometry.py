@@ -599,9 +599,9 @@ class MeshTop:
             with np.errstate(divide="ignore", invalid="ignore"):
                 u = (d[..., 0] * v1[..., 1] - v1[..., 0] * d[..., 1]) / den
                 v = (v0[..., 0] * d[..., 1] - d[..., 0] * v0[..., 1]) / den
-            z = tri[..., 0, 2] + u * (tri[..., 1, 2] - tri[..., 0, 2]) + v * (tri[..., 2, 2] - tri[..., 0, 2])
-            ok = valid & (np.abs(den) > 1e-12) & (u >= -1e-6) & (v >= -1e-6) & (u + v <= 1 + 1e-6) \
-                & (np.abs(z - rh[:, None]) < tol)
+                z = tri[..., 0, 2] + u * (tri[..., 1, 2] - tri[..., 0, 2]) + v * (tri[..., 2, 2] - tri[..., 0, 2])
+                ok = valid & (np.abs(den) > 1e-12) & (u >= -1e-6) & (v >= -1e-6) & (u + v <= 1 + 1e-6) \
+                    & (np.abs(z - rh[:, None]) < tol)  # degenerate triangles give NaN: excluded
             zz = np.where(ok, z, -np.inf).max(axis=1)
             fin = np.isfinite(zz)
             out[a:a + chunk][fin] = zz[fin]

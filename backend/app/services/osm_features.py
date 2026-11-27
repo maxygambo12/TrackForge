@@ -75,7 +75,15 @@ def _query(bbox) -> dict:
         f'way["barrier"~"^(guard_rail|jersey_barrier|concrete_block|wall|retaining_wall)$"]{b};'
         ");out body geom;"
     )
-    data = _query_raw(q)
+    try:
+        data = _query_raw(q)
+    except Exception:
+        # Overpass unreachable: an area cached before barriers were added (v3) still has its
+        # buildings, trees and furniture; better that than losing them all
+        old = CACHE / f"feat3_{key}.json"
+        if old.exists():
+            return json.loads(old.read_text("utf-8"))
+        raise
     path.write_text(json.dumps(data), "utf-8")
     return data
 

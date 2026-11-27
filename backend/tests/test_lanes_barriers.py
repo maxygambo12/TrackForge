@@ -82,3 +82,42 @@ def test_barriers_never_stand_on_a_road():
     assert len(rp) and np.ptp(rp[:, 0]) > 90
     cp = conc.arrays()[0]
     assert len(cp) and not (np.abs(cp[:, 1]) < 3.4).any()  # nothing on the lanes
+
+
+def test_tunnels_meeting_underground_stay_tunnels_at_the_junction():
+    """Tunnel pieces that meet each other at a node are inside the tunnel there (not portals):
+    pulling those ends to the elevation data would drag the tunnel to the hill surface."""
+    from shapely.geometry import box
+    from app.geo.projection import LocalProjection
+    from app.pipeline.build import FlatHeightmap
+    from app.pipeline.network import _network_lines
+    from app.services.overpass import Way
+
+    lon0, lat0, d = 7.42, 43.73, 0.001  # ~80-110 m steps
+    P = {1: (lon0, lat0), 2: (lon0 + d, lat0), 3: (lon0 + 2 * d, lat0), 4: (lon0 + d, lat0 + d), 5: (lon0 - d, lat0)}
+    tun = {"highway": "service", "tunnel": "yes"}
+    ways = [Way(10, [5, 1], [P[5], P[1]], {"highway": "residential"}),  # ordinary road up to the portal at 1
+            Way(11, [1, 2], [P[1], P[2]], tun), Way(12, [2, 3], [P[2], P[3]], tun), Way(13, [2, 4], [P[2], P[4]], tun)]
+    proj = LocalProjection.for_points(list(P.values()))
+    poly = box(-500, -500, 500, 500)
+    lines, _ = _network_lines(poly, ways, proj, FlatHeightmap())
+    at = {}
+    for ln in lines:
+        for side, key in enumerate(ln.ends):
+            at.setdefault(key, []).append(int(ln.st()[0 if side == 0 else -1]))
+    assert at[2] == [2, 2, 2]  # underground junction: inside the tunnel
+    assert sorted(at[1]) == [0, 0]  # portal: the tunnel meets ordinary road here
+
+
+def test_underground_dead_end_is_not_a_portal():
+    from app.pipeline.network import _bury_dead_end_tunnels
+
+    deep = _line(0, 100, ends=("J", "X"))  # tunnel ending deep inside a hill
+    deep.struct = np.full(len(deep.xy), 2, np.int8); deep.struct[[0, -1]] = 0
+    deep.h_dem = np.full(len(deep.xy), 30.0)  # hill surface 30 m above the road
+    portal = _line(0, 100, y=50, ends=("K", "Y"))  # tunnel ending at a real portal
+    portal.struct = deep.struct.copy()
+    portal.h_dem = np.full(len(portal.xy), 0.5)
+    _bury_dead_end_tunnels([deep, portal])
+    assert deep.struct[-1] == 2 and deep.struct[0] == 2  # both ends underground (no other road there)
+    assert portal.struct[-1] == 0 and portal.struct[0] == 0  # at ground level: real portals

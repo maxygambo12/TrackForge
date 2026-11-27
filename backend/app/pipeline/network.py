@@ -404,6 +404,7 @@ def area_mode(polygon_lonlat, ways: list[Way], proj: LocalProjection, hm: Height
         raise ValueError("No drivable roads inside the area.")
     solve_heights(lines, None, ground_fn=lambda q: _sample_h(hm, proj, q))
     main = _longest_chain(lines)
+    _bury_dead_end_tunnels(lines)
     return Network(lines, main, _junctions(lines, jspecs))
 
 
@@ -443,8 +444,9 @@ def road_mode_with_side_roads(path_lonlat, ways: list[Way], proj: LocalProjectio
                                   cut_struct=deck, keep=_carriageway_filter(main) if carriageways_only else None)
     lines = [main] + side
     solve_heights(lines, main, ground_fn=lambda q: _sample_h(hm, proj, q),
-                  osm_crossings=_crossing_lines(ways, proj) if structures and not side else None)
+                  osm_crossings=_crossing_lines(ways, proj) if structures and (carriageways_only or not side) else None)
     jspecs = [(pt, rad, [(li + 1, sd) for li, sd in mem]) for pt, rad, mem in jspecs]
+    _bury_dead_end_tunnels(lines)
     return Network(lines, main, _junctions(lines, jspecs) + _main_join_pads(side))
 
 
@@ -462,6 +464,25 @@ def _main_join_pads(side: list[RoadLine], back: float = 1.0):
             h = float(np.interp(s, ln.s[: len(ln.h)], ln.h))
             out.append((pt, h, float(ln.hw.max()) + SHOULDER))
     return out
+
+
+def _bury_dead_end_tunnels(lines, depth: float = 3.0):
+    """A tunnel that stops without meeting another road (an underground car park, or cut off
+    at the edge of the selection) ends underground, not at a portal: its last sample would
+    otherwise make the terrain dig a pit down to it. Judged by the solved height: more than
+    `depth` m under the natural ground. Real portals at dead ends are near ground level."""
+    count: dict = {}
+    for ln in lines:
+        for key in ln.ends:
+            count[key] = count.get(key, 0) + 1
+    for ln in lines:
+        st = ln.struct
+        if st is None or len(st) < 2 or ln.h_dem is None or ln.closed:
+            continue
+        for side, key in enumerate(ln.ends):
+            e, nb = (0, 1) if side == 0 else (-1, -2)
+            if st[e] == 0 and st[nb] == 2 and count.get(key, 0) <= 1 and ln.h[e] < ln.h_dem[e] - depth:
+                st[e] = 2
 
 
 def _junctions(lines, jspecs):
@@ -596,6 +617,28 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
         for side, key in ((0, ln.ends[0]), (1, ln.ends[1])):
             if not str(key).startswith(("free", "main")):
                 ends.setdefault(key, []).append((li, side))
+    # A piece end is a portal / abutment (ground level) only where the structure meets ordinary
+    # road. Where every road at a junction is the same structure (tunnels meeting underground,
+    # a bridge made of several OSM ways) the end is inside it: pulling it to the elevation data
+    # would drag the structure to the hill surface above / the valley floor below.
+    def code(li):
+        st = lines[li].struct
+        return int(st.max()) if st is not None and len(st) else 0
+
+    for key, members in ends.items():
+        codes = {code(li) for li, _ in members}
+        if len(members) >= 2 and len(codes) == 1 and 0 not in codes:
+            for li, side in members:
+                lines[li].struct[0 if side == 0 else -1] = code(li)
+    if main is not None:  # a structure joining the main road's own deck / tunnel: inside it too
+        mtree, mst = cKDTree(main.xy), main.st()
+        for li, ln in enumerate(lines):
+            for side, key in enumerate(ln.ends):
+                if str(key).startswith("main") and code(li):
+                    j = int(mtree.query(ln.xy[0 if side == 0 else -1])[1])
+                    if mst[j] == code(li):
+                        ln.struct[0 if side == 0 else -1] = mst[j]
+
     jspecs = []
     for key, members in ends.items():
         if len(members) < 2:
