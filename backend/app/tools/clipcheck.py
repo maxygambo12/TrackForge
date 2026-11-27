@@ -72,3 +72,5 @@ if len(tun):
     bad = (tz - q[:, 2] > 0.005) & (st == 0)
     dist = tt.query(q[bad, :2])[0]
     print(f"road/shoulder clips within 25 m of a tunnel portal: {(dist < 25).mean() * 100:.0f}% of {bad.sum()}")
+
+__import__("shutil").rmtree(BUILDS_DIR / f"_clip_{tid}", ignore_errors=True)  # scratch build
