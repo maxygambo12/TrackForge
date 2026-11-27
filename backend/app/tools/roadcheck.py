@@ -138,7 +138,8 @@ def main(argv=None):
     pts2d, _, _ = G.terrain_points(b.domain, net, b.model)
     tpos, _ = G.terrain_mesh(b.domain, pts2d, b.model)
     terrain = LinearNDInterpolator(tpos[:, :2], tpos[:, 2])
-    road, sh, jn = G.build_road_surfaces(net)
+    roads, sh, jn = G.build_road_surfaces(net)
+    road = G.merged(*roads.values())
     st_tree = cKDTree(S[:, :2])
     for name, mb in (("roads", road), ("shoulders", sh), ("junctions", jn)):
         pos, _, _, idx = mb.arrays()

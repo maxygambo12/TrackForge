@@ -126,8 +126,8 @@ def test_crossroads_surface_has_no_lip():
     for i, ln in enumerate(arms):
         ln.lift = 0.0015 * i
     net = Network(arms, arms[0], [(np.array([0.0, 0.0]), 0.0, 3.5 + G.SHOULDER + 0.5)])
-    road, sh, jn = G.build_road_surfaces(net)
-    top = G.MeshTop(road, sh, jn)
+    roads, sh, jn = G.build_road_surfaces(net)
+    top = G.MeshTop(*roads.values(), sh, jn)
     # transects every 0.5 m across the junction, sampled every 1 cm: a step (lip) keeps its
     # size at any spacing, a fold where two roads that disagree at a corner meet does not
     t = np.arange(-9.0, 9.0001, 0.01)

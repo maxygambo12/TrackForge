@@ -50,7 +50,8 @@ def check(name, mb):
               f"  worst {max(0, diff.max()):.2f} m")
 
 
-road, sh, jn = G.build_road_surfaces(b.net)
+roads, sh, jn = G.build_road_surfaces(b.net)
+road = G.merged(*roads.values())
 check("roads", road)
 check("shoulders", sh)
 check("junctions", jn)

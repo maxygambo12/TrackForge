@@ -42,6 +42,8 @@ class RoadLine:
     struct: np.ndarray | None = None  # per point: 0 road, 1 bridge, 2 tunnel
     h_dem: np.ndarray | None = None  # raw elevation per point (input to the height solver)
     lit: bool = False  # OSM lit=yes (street lamps along it)
+    lanes: np.ndarray | None = None  # per point: number of lanes (markings), default 2
+    oneway: np.ndarray | None = None  # per point: one-way carriageway (no centre line)
     s: np.ndarray = field(init=False)
 
     def __post_init__(self):
@@ -54,6 +56,12 @@ class RoadLine:
     def st(self) -> np.ndarray:
         return self.struct if self.struct is not None else np.zeros(len(self.xy), np.int8)
 
+    def lane_keys(self) -> np.ndarray:
+        """Per point (lanes, oneway) packed as lanes * 2 + oneway: selects the road marking."""
+        n = np.full(len(self.xy), 2) if self.lanes is None else np.asarray(self.lanes, int)
+        o = np.zeros(len(self.xy), int) if self.oneway is None else np.asarray(self.oneway, int)
+        return np.clip(n, 1, MAX_LANES) * 2 + o
+
     def p3(self) -> np.ndarray:
         return np.column_stack([self.xy, self.h + self.lift])
 
@@ -65,29 +73,51 @@ class Network:
     junctions: list[tuple[np.ndarray, float, float]]  # (xy, height, radius)
 
 
+MAX_LANES = 6
+
+
+def is_oneway(tags: dict) -> bool:
+    """OSM one-way (motorways and roundabouts are one-way unless tagged otherwise)."""
+    ow = tags.get("oneway")
+    if ow in ("yes", "1", "true", "-1"):
+        return True
+    if ow in ("no", "0", "false"):
+        return False
+    return tags.get("highway") in ("motorway", "motorway_link") or tags.get("junction") in ("roundabout", "circular")
+
+
+def _tag_width(tags: dict) -> float | None:
+    if "width" not in tags:
+        return None
+    try:
+        return float(str(tags["width"]).split(";")[0].replace("m", "").strip())
+    except ValueError:
+        return None
+
+
+def lanes_from_tags(tags: dict) -> int:
+    """Number of lanes of this carriageway (lanes=*, else from width=*, else typical)."""
+    try:
+        n = int(str(tags.get("lanes", "")).split(";")[0])
+        if n > 0:
+            return n  # markings cap at MAX_LANES (lane_keys); the width does not
+    except ValueError:
+        pass
+    w = _tag_width(tags)
+    if w is not None:
+        return max(1, int(round(w / LANE_W)))
+    hw_type = tags.get("highway", "road")
+    if hw_type.endswith("_link"):
+        return 1
+    if is_oneway(tags):
+        return 2 if hw_type in ("motorway", "trunk") else 1
+    return DEFAULT_LANES.get(hw_type, 2)
+
+
 def half_width_from_tags(tags: dict) -> float:
-    w = None
-    if "width" in tags:
-        try:
-            w = float(str(tags["width"]).split(";")[0].replace("m", "").strip())
-        except ValueError:
-            w = None
+    w = _tag_width(tags)
     if w is None:
-        hw_type = tags.get("highway", "road").replace("_link", "")
-        lanes = None
-        try:
-            lanes = int(str(tags.get("lanes", "")).split(";")[0])
-        except ValueError:
-            pass
-        if lanes is None:
-            lanes = DEFAULT_LANES.get(hw_type, 2)
-            if tags.get("oneway") in ("yes", "1", "true") and hw_type not in ("motorway", "trunk"):
-                lanes = 1
-            if tags.get("highway", "").endswith("_link"):
-                lanes = 1
-            if tags.get("oneway") in ("yes", "1", "true") and hw_type in ("motorway", "trunk"):
-                lanes = 2
-        w = lanes * LANE_W
+        w = lanes_from_tags(tags) * LANE_W
     return float(np.clip(w, MIN_WIDTH, MAX_WIDTH)) / 2
 
 
@@ -128,6 +158,52 @@ def _nearest_way_struct(ways_xy: list[tuple[np.ndarray, int]], pts: np.ndarray, 
             best[i0:i0 + 2048][sel] = dm[sel]
             out[i0:i0 + 2048][sel] = code
     return out
+
+
+def _match_ways(ways_xy: list[np.ndarray], pts: np.ndarray, tang: np.ndarray | None, max_d: float = 20.0,
+                min_align: float = 0.8) -> np.ndarray:
+    """Index of the nearest way running in the same direction as the path at each point
+    (-1 if none within max_d). With tang=None any direction counts."""
+    out = np.full(len(pts), -1)
+    best = np.full(len(pts), np.inf)
+    for wi, xy in enumerate(ways_xy):
+        a, b = xy[:-1], xy[1:]
+        ab = b - a
+        seg_len = np.maximum(np.linalg.norm(ab, axis=1), 1e-9)
+        u = ab / seg_len[:, None]
+        for i0 in range(0, len(pts), 2048):
+            p = pts[i0:i0 + 2048, None, :]
+            t = np.clip(((p - a) * ab).sum(-1) / seg_len ** 2, 0, 1)
+            d = np.linalg.norm(p - (a + ab * t[..., None]), axis=-1)
+            if tang is not None:
+                align = np.abs((tang[i0:i0 + 2048, None, :] * u[None]).sum(-1))
+                d = np.where(align > min_align, d, np.inf)
+            j = d.argmin(1)
+            dm = d[np.arange(len(j)), j]
+            sel = (dm < best[i0:i0 + 2048]) & (dm < max_d)
+            best[i0:i0 + 2048][sel] = dm[sel]
+            out[i0:i0 + 2048][sel] = wi
+    return out
+
+
+def _clean_runs(v: np.ndarray, min_run: int, closed: bool = False) -> np.ndarray:
+    """Merge runs of equal values shorter than min_run into their longer neighbour."""
+    v = np.asarray(v).copy()
+    for _ in range(20):
+        cuts = np.nonzero(np.diff(v))[0] + 1
+        bounds = np.concatenate([[0], cuts, [len(v)]])
+        lens = np.diff(bounds)
+        if len(lens) <= 1 or lens.min() >= min_run:
+            break
+        k = int(np.argmin(lens))
+        a, b = bounds[k], bounds[k + 1]
+        left = v[a - 1] if a > 0 else None
+        right = v[b] if b < len(v) else None
+        if left is None or (right is not None and lens[k + 1] > lens[k - 1]):
+            v[a:b] = right
+        else:
+            v[a:b] = left
+    return v
 
 
 def _nearest_way_hw(ways_xy: list[tuple[np.ndarray, float]], pts: np.ndarray, max_d: float = 20.0) -> np.ndarray:
@@ -270,21 +346,32 @@ def road_mode(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap
     xy = resample(xy, STEP, closed)
     xy = smooth_xy(xy, STEP, 6.0, closed)
 
-    ways_xy = [(proj.fwd_pts(w.coords), half_width_from_tags(w.tags)) for w in ways if len(w.coords) >= 2]
-    hw = _nearest_way_hw(ways_xy, xy)
-    if np.all(np.isnan(hw)):
-        hw[:] = 3.5
+    # width, lanes and one-way from the OSM way the route actually drives on: the nearest way
+    # running in the same direction (a crossing road at a junction must not change them)
+    vw = [w for w in ways if len(w.coords) >= 2]
+    wxy = [proj.fwd_pts(w.coords) for w in vw]
+    match = _match_ways(wxy, xy, tangents(xy, closed)) if vw else np.full(len(xy), -1)
+    if vw and (match < 0).any():
+        loose = _match_ways(wxy, xy[match < 0], None)
+        match[match < 0] = loose
+    if (match >= 0).any():
+        idx = np.arange(len(xy))
+        good = match >= 0
+        match = match[np.clip(np.interp(idx, idx[good], idx[good]).round().astype(int), 0, len(xy) - 1)]
+        tags = [vw[m].tags for m in match]
+        hw = np.array([half_width_from_tags(t) for t in tags])
+        key = np.array([min(lanes_from_tags(t), MAX_LANES) * 2 + int(is_oneway(t)) for t in tags])
     else:
-        idx = np.arange(len(hw))
-        good = ~np.isnan(hw)
-        hw = np.interp(idx, idx[good], hw[good])
+        hw, key = np.full(len(xy), 3.5), np.full(len(xy), 4)
+    key = _clean_runs(key, int(60 / STEP), closed)  # lane changes: no blips shorter than 60 m
     # widths change gently (no steps in the ribbon)
     hw = moving_average(_median(hw, 25), 31, closed)
 
     lit_ways = [(proj.fwd_pts(w.coords), 1.0 if w.tags.get("lit") in ("yes", "24/7", "automatic") else 0.0)
                 for w in ways if len(w.coords) >= 2]
     lit_frac = np.nanmean(_nearest_way_hw(lit_ways, xy[::10], max_d=15.0)) if lit_ways else 0.0
-    line = RoadLine(xy, np.zeros(len(xy)), hw, closed=closed, kind="main", lit=bool(lit_frac > 0.5))
+    line = RoadLine(xy, np.zeros(len(xy)), hw, closed=closed, kind="main", lit=bool(lit_frac > 0.5),
+                    lanes=key // 2, oneway=(key % 2).astype(bool))
     line.h_dem = _sample_h(hm, proj, xy)
     line.h = smooth_heights(line.h_dem, line.s, closed)  # provisional; the solver refines it
     if structures:
@@ -320,17 +407,40 @@ def area_mode(polygon_lonlat, ways: list[Way], proj: LocalProjection, hm: Height
     return Network(lines, main, _junctions(lines, jspecs))
 
 
+CARRIAGEWAY_KINDS = {"motorway", "trunk", "primary", "secondary", "tertiary"}
+
+
+def _carriageway_filter(main: RoadLine, max_d: float = 60.0):
+    """keep(xy, tags): is this piece the other carriageway of a divided road the route is on
+    (one-way, major, running alongside within max_d m, and not the route's own carriageway)?"""
+    mtree = cKDTree(main.xy)
+    mt = tangents(main.xy, main.closed)
+
+    def keep(xy, tags):
+        if not is_oneway(tags) or tags.get("highway") not in CARRIAGEWAY_KINDS or len(xy) < 2:
+            return False
+        q = resample(xy, 5.0)
+        d, j = mtree.query(q)
+        along = np.abs((tangents(q, False) * mt[j]).sum(1)) > 0.9
+        return bool(np.median(d) <= max_d and np.median(d) > 3.0 and (along & (d <= max_d)).mean() > 0.6)
+    return keep
+
+
 def road_mode_with_side_roads(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap,
-                              corridor, structures: bool = True) -> Network:
+                              corridor, structures: bool = True, carriageways_only: bool = False) -> Network:
     """The routed road plus every other drivable road inside the corridor.
 
     Side roads are clipped where they meet the main road's surface, and their ends there
     are pinned to the main road's height so the junction is seamless.
+    carriageways_only: just the other carriageway(s) of divided roads the route drives on
+    (so a dual carriageway is complete even without side roads).
     """
     net = road_mode(path_lonlat, ways, proj, hm, structures=structures, solve=False)
     main = net.main
     band = main_band(main, extra=0.8, skip_structures=True)
-    side, jspecs = _network_lines(corridor, ways, proj, hm, cut_out=band, main=main, structures=structures)
+    deck = main_band(main, extra=0.8, only_structures=True) if structures else None
+    side, jspecs = _network_lines(corridor, ways, proj, hm, cut_out=band, main=main, structures=structures,
+                                  cut_struct=deck, keep=_carriageway_filter(main) if carriageways_only else None)
     lines = [main] + side
     solve_heights(lines, main, ground_fn=lambda q: _sample_h(hm, proj, q),
                   osm_crossings=_crossing_lines(ways, proj) if structures and not side else None)
@@ -363,11 +473,12 @@ def _junctions(lines, jspecs):
     return out
 
 
-def main_band(ln: RoadLine, extra: float = 0.8, skip_structures: bool = False):
+def main_band(ln: RoadLine, extra: float = 0.8, skip_structures: bool = False, only_structures: bool = False):
     """Polygon covering the paved road (+extra m each side), following its varying width.
 
     skip_structures: leave out bridge decks and tunnels (nothing can join the road there;
     roads passing under a bridge or over a tunnel must not be cut and pinned to it).
+    only_structures: just the bridge decks and tunnels (None if there are none).
     """
     xy = np.vstack([ln.xy, ln.xy[:1]]) if ln.closed else ln.xy
     hw = np.concatenate([ln.hw, ln.hw[:1]]) if ln.closed else ln.hw
@@ -375,28 +486,36 @@ def main_band(ln: RoadLine, extra: float = 0.8, skip_structures: bool = False):
     t = tangents(xy, False)
     nrm = np.column_stack([-t[:, 1], t[:, 0]]) * (hw + extra)[:, None]
     left, right = xy + nrm, xy - nrm
-    quads = [Polygon([left[i], left[i + 1], right[i + 1], right[i]]) for i in range(len(xy) - 1)
-             if not (skip_structures and st[i] > 0 and st[i + 1] > 0)]
+    deck = (st[:-1] > 0) & (st[1:] > 0)
+    keep = ~deck if skip_structures else deck if only_structures else np.ones(len(deck), bool)
+    quads = [Polygon([left[i], left[i + 1], right[i + 1], right[i]]) for i in np.nonzero(keep)[0]]
     quads = [q if q.is_valid else q.buffer(0) for q in quads]
+    if only_structures:
+        return unary_union(quads).buffer(0.05) if quads else None
     disc_ends = [] if ln.closed else [Point(xy[0]).buffer(hw[0] + extra), Point(xy[-1]).buffer(hw[-1] + extra)]
     return unary_union(quads + disc_ends).buffer(0.05)
 
 
 def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, cut_out=None,
-                   main: RoadLine | None = None, structures: bool = True):
+                   main: RoadLine | None = None, structures: bool = True, cut_struct=None, keep=None):
     """OSM ways inside `poly` -> smoothed RoadLines split at junctions, heights pinned.
 
-    cut_out: area removed from every road (the main road's surface in road mode); road ends
-    on its border are pinned to `main`'s height.
+    cut_out: area removed from ordinary roads (the main road's surface at ground level in road
+    mode); cut_struct: area removed from bridges/tunnels (the main road's own decks and
+    tunnels: the same structure, which must not be built twice). Road ends on either border
+    are pinned to `main`'s height. keep(xy, tags): optional filter on whole OSM ways.
     """
     region = poly.difference(cut_out) if cut_out is not None else poly
     pregion = prep(region)
+    region_s = poly.difference(cut_struct) if cut_struct is not None else poly
     crossings = _crossing_lines(ways, proj) if structures else []
     skip_tunnel = ("building_passage",) if structures else ("yes", "building_passage")
     ways = [w for w in ways if w.tags.get("tunnel") not in skip_tunnel and len(w.coords) >= 2]
     ways_xy = {w.id: proj.fwd_pts(w.coords) for w in ways}
-    ppoly = prep(poly)
-    ways = [w for w in ways if (ppoly if structures and struct_code(w.tags) else pregion)
+    if keep is not None:
+        ways = [w for w in ways if keep(ways_xy[w.id], w.tags)]
+    pregion_s = prep(region_s)
+    ways = [w for w in ways if (pregion_s if structures and struct_code(w.tags) else pregion)
             .intersects(LineString(ways_xy[w.id]))]
     if not ways:
         return [], []
@@ -415,14 +534,17 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
             if b > a:
                 pieces.append((xy[a:b + 1], w.tags, w.nodes[a], w.nodes[b]))
 
-    on_main = (lambda pt: cut_out.distance(Point(pt)) < 0.5) if cut_out is not None else (lambda pt: False)
+    def on_border(area):
+        return (lambda pt: area.distance(Point(pt)) < 0.5) if area is not None else (lambda pt: False)
     lines: list[RoadLine] = []
     free = 0
     for xy, tags, ka, kb in pieces:
         ls = LineString(xy)
-        # A bridge/tunnel crosses the main road at another level, it never joins it: clip it
-        # to the corridor only, not to the main road's surface.
-        reg = poly if structures and struct_code(tags) else region
+        # A bridge/tunnel crosses the main road's ground-level parts at another level, it never
+        # joins them: it is only cut where it is the main road's own deck / tunnel.
+        is_struct = bool(structures and struct_code(tags))
+        reg = region_s if is_struct else region
+        on_main = on_border(cut_struct if is_struct else cut_out)
         if reg.contains(ls):
             parts = [(xy, ka, kb)]
         else:
@@ -442,15 +564,16 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
             keys = []
             for k, pt in ((sa, c[0]), (sb, c[-1])):
                 free += 1
-                if k is None or (on_main(pt) and reg is region):
-                    k = f"main{free}" if on_main(pt) and reg is region else f"free{free}"
+                if k is None or on_main(pt):
+                    k = f"main{free}" if on_main(pt) else f"free{free}"
                 keys.append(k)
             rs = resample(c, STEP)
             rs = smooth_xy(rs, STEP, 5.0, False) if len(rs) > 4 else rs
             hw = np.full(len(rs), half_width_from_tags(tags))
             kind = tags.get("highway", "road")
             ln = RoadLine(rs, np.zeros(len(rs)), hw, kind=kind, name=tags.get("name", ""), ends=tuple(keys),
-                          lit=tags.get("lit") in ("yes", "24/7", "automatic", "sunset-sunrise"))
+                          lit=tags.get("lit") in ("yes", "24/7", "automatic", "sunset-sunrise"),
+                          lanes=np.full(len(rs), lanes_from_tags(tags)), oneway=np.full(len(rs), is_oneway(tags)))
             ln.h_dem = _sample_h(hm, proj, rs)
             ln.h = smooth_heights(ln.h_dem, ln.s, False)  # provisional; the solver refines it
             code = struct_code(tags) if structures else 0
@@ -716,17 +839,18 @@ class RoadSurface:
                 S[cand, col] = self.tuck(outer[cand], S[cand, col], S[cand, self.LID])
 
     def top(self, pts: np.ndarray, ref_h: np.ndarray, exclude=None, tol: float = 1.5,
-            beyond: float = 0.0, k: int = 128, chunk: int = 2048) -> np.ndarray:
+            beyond: float = 0.0, k: int = 128, chunk: int = 2048, shoulders: bool = True) -> np.ndarray:
         """Highest ribbon surface at each point (NaN where no ribbon covers it). Only roads
         within `tol` m of ref_h count (not a bridge overhead); `exclude` skips a line (one id,
         or one per point). beyond > 0 also counts points up to that far past a shoulder,
-        continuing its slope."""
+        continuing its slope. shoulders=False: the lanes only."""
         pts = np.asarray(pts, float).reshape(-1, 2)
         ref_h = np.broadcast_to(np.asarray(ref_h, float), (len(pts),))
         excl = None if exclude is None else np.broadcast_to(np.asarray(exclude, float), (len(pts),))
         if len(pts) > chunk:
             return np.concatenate([self.top(pts[i:i + chunk], ref_h[i:i + chunk],
-                                            None if excl is None else excl[i:i + chunk], tol, beyond, k, chunk)
+                                            None if excl is None else excl[i:i + chunk], tol, beyond, k, chunk,
+                                            shoulders)
                                    for i in range(0, len(pts), chunk)])
         out = np.full(len(pts), np.nan)
         if self.tree is None or not len(pts):
@@ -750,7 +874,7 @@ class RoadSurface:
         # length only: two roads ending at the same junction must not cover each other there.
         half = 0.5 * self.step + 0.3 * lat + 1e-6
         station = q[..., self.ST] + along
-        ok = (valid & (np.abs(along) <= half) & (lat <= hw + SHOULDER + beyond)
+        ok = (valid & (np.abs(along) <= half) & (lat <= hw + (SHOULDER if shoulders else 0.0) + beyond)
               & ((station > 1e-3) | ~np.isfinite(q[..., self.LEN]))
               & (station < q[..., self.LEN] - 1e-3)
               & (np.abs(q[..., self.Z] - ref_h.reshape(-1, 1)) < tol))

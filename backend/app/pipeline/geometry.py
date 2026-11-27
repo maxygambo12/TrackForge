@@ -10,7 +10,7 @@ from scipy.spatial import Delaunay, cKDTree
 from shapely.geometry import Polygon
 from shapely.geometry.polygon import orient
 
-from .meshutil import MeshBuilder, fix_folds, strip_indices, tangents
+from .meshutil import MeshBuilder, cumlen, fix_folds, resample, strip_indices, tangents
 from .network import SHOULDER, SHOULDER_DROP, Network, RoadLine  # noqa: F401
 from .textures import ROAD_TEX_LENGTH_M
 
@@ -134,16 +134,17 @@ def build_road_surfaces(net: Network):
     2. junction pads fitted just under those finished meshes;
     3. ribbons again, with the ends that meet a junction or the main road tucked under the
        pad / road there (ends lie inside pads, not on their rims, so step 2 stays valid).
-    Returns (road, shoulder, junction) MeshBuilders.
+    Returns (roads, shoulder, junction): roads is a dict lane key -> MeshBuilder (one per
+    marking style, see RoadLine.lane_keys); the others are MeshBuilders.
     """
     from .network import junction_pads
 
-    road, sh, jn = MeshBuilder(), MeshBuilder(), MeshBuilder()
+    road, sh, jn = {}, MeshBuilder(), MeshBuilder()
     cache: dict = {}  # shoulder tucks from pass 1, reused in pass 3
     build_roads(net, road, sh, cache=cache)
     if not net.junctions:
         return road, sh, jn
-    pads = junction_pads(net, top_fn=MeshTop(road, sh))
+    pads = junction_pads(net, top_fn=MeshTop(*road.values(), sh))
     C = np.array([p[0] for p in pads])
     CH = np.array([p[1] for p in pads])
     RIM = np.array([p[3] for p in pads])  # (P, segs) rim heights
@@ -181,7 +182,7 @@ def build_road_surfaces(net: Network):
             out[ok] = np.maximum(sub, z)
         return out
 
-    road, sh = MeshBuilder(), MeshBuilder()
+    road, sh = {}, MeshBuilder()
     build_roads(net, road, sh, pads_top=pads_top, cache=cache)
     build_junctions(net, jn)
     return road, sh, jn
@@ -251,16 +252,24 @@ def densify_near(ln: RoadLine, etree, zone: float = JOIN_ZONE, step: float = JOI
     h = np.concatenate([ln.h, ln.h[:1]]) if ln.closed else ln.h
     hw = np.concatenate([ln.hw, ln.hw[:1]]) if ln.closed else ln.hw
     new_xy = np.column_stack([np.interp(t, s, xy[:, 0]), np.interp(t, s, xy[:, 1])])
-    st = None
-    if ln.struct is not None:
-        sc = np.concatenate([ln.struct, ln.struct[:1]]) if ln.closed else ln.struct
-        st = sc[np.clip(np.searchsorted(s, t, side="right") - 1, 0, len(sc) - 1)].astype(np.int8)
-    return dataclasses.replace(ln, xy=new_xy, h=np.interp(t, s, h), hw=np.interp(t, s, hw), struct=st, h_dem=None)
+    seg = np.searchsorted(s, t, side="right") - 1  # per new point: the original section it is in
+
+    def carry(a, dtype):  # per-point labels: take the section's value
+        if a is None:
+            return None
+        ac = np.concatenate([a, a[:1]]) if ln.closed else a
+        return ac[np.clip(seg, 0, len(ac) - 1)].astype(dtype)
+
+    return dataclasses.replace(ln, xy=new_xy, h=np.interp(t, s, h), hw=np.interp(t, s, hw),
+                               struct=carry(ln.struct, np.int8), lanes=carry(ln.lanes, int),
+                               oneway=carry(ln.oneway, bool), h_dem=None)
 
 
-def build_road(ln: RoadLine, road: MeshBuilder, shoulder: MeshBuilder, tuck=None, end_tuck=None,
+def build_road(ln: RoadLine, road, shoulder: MeshBuilder, tuck=None, end_tuck=None,
                joined=(False, False)):
-    """tuck(pts, z) -> z: optional lowering of the shoulders' free outer edges.
+    """road: one MeshBuilder, or a dict lane key -> MeshBuilder (see RoadLine.lane_keys) to
+    split the surface where the number of lanes changes (each key has its own markings).
+    tuck(pts, z) -> z: optional lowering of the shoulders' free outer edges.
     end_tuck(pts, z) -> z: optional lowering of the end cross-sections flagged in `joined`."""
     xy, h, hw, T, s, le, re, lo, ro = road_edges(ln)
     n = len(xy)
@@ -276,7 +285,18 @@ def build_road(ln: RoadLine, road: MeshBuilder, shoulder: MeshBuilder, tuck=None
     uv[:, 0, 0], uv[:, 1, 0] = 0.0, 1.0
     uv[:, :, 1] = v[:, None]
     up = np.tile([0.0, 0.0, 1.0], (n * 2, 1))
-    road.add(pos.reshape(-1, 3), uv.reshape(-1, 2), strip_indices(n, 2), up)
+    if isinstance(road, MeshBuilder):
+        road.add(pos.reshape(-1, 3), uv.reshape(-1, 2), strip_indices(n, 2), up)
+    else:
+        keys = ln.lane_keys()
+        if ln.closed:
+            keys = np.concatenate([keys, keys[:1]])
+        seg_key = keys[:-1]  # section i -> i+1 takes the key of its start
+        for a, b in _key_runs(seg_key):
+            sl = slice(a, b + 1)  # sections a..b-1 use vertices a..b (shared at run joins)
+            m = b + 1 - a
+            road.setdefault(int(seg_key[a]), MeshBuilder()).add(
+                pos[sl].reshape(-1, 3), uv[sl].reshape(-1, 2), strip_indices(m, 2), up[: m * 2])
     # shoulders: [outer-left, left] and [right, outer-right]
     for cols in ((lo, le, -SHOULDER_DROP, 0.0), (re, ro, 0.0, -SHOULDER_DROP)):
         a, b, za, zb = cols
@@ -299,14 +319,14 @@ def build_road(ln: RoadLine, road: MeshBuilder, shoulder: MeshBuilder, tuck=None
 def build_walls(ln: RoadLine, walls: MeshBuilder, skip_fn=None, height=0.8, thick=0.18, only=None):
     """Low guardrail-style walls just beyond each shoulder.
 
-    skip_fn(xy) -> bool mask of gaps; only: per-section bool mask restricting walls to it.
+    skip_fn(xy, z) -> bool mask of gaps; only: per-section bool mask restricting walls to it.
     """
     xy, h, hw, T, s = _closed_arrays(ln)
     n = len(xy)
     for side in (1, -1):
         base = fix_folds(_offset(xy, T, side * (hw + SHOULDER + 0.3)), T)
         outer = fix_folds(_offset(xy, T, side * (hw + SHOULDER + 0.3 + thick)), T)
-        keep = np.ones(n, bool) if skip_fn is None else ~skip_fn(base)
+        keep = np.ones(n, bool) if skip_fn is None else ~skip_fn(base, h)
         if only is not None:
             keep &= only
         z0 = h - 0.15
@@ -341,6 +361,74 @@ def build_walls(ln: RoadLine, walls: MeshBuilder, skip_fn=None, height=0.8, thic
                 walls.add(pos, uv.reshape(-1, 2), tris, nrm)
 
 
+# OSM barrier=* -> (height, thickness, which mesh): rails get the guardrail texture
+BARRIER_DIMS = {
+    "guard_rail": (0.75, 0.12, "rail"),
+    "jersey_barrier": (0.85, 0.5, "concrete"),
+    "concrete_block": (0.8, 0.6, "concrete"),
+    "wall": (1.2, 0.3, "concrete"),
+    "retaining_wall": (1.0, 0.4, "concrete"),
+}
+
+
+def build_barriers(barriers, net: Network, model: "TerrainModel", rail: MeshBuilder, concrete: MeshBuilder,
+                   domain=None, step: float = 1.0) -> int:
+    """Walls where OpenStreetMap maps road barriers (guard rails, jersey barriers, walls).
+
+    barriers: [(xy (N,2) ENU, kind)]. Each stands on the road surface where it runs along a
+    road (shoulder / median), else on the terrain; any part that would stand on a road's
+    lanes is left out, so a barrier never blocks or hides a road.
+    """
+    from .network import road_surface
+
+    surf = road_surface(net) if net.lines else None
+    count = 0
+    for xy, kind in barriers:
+        height, thick, which = BARRIER_DIMS.get(kind, BARRIER_DIMS["wall"])
+        xy = np.asarray(xy, float)
+        if len(xy) < 2 or cumlen(xy)[-1] < 2.0:
+            continue
+        xy = resample(xy, step)
+        ground = model.height(xy)
+        z = ground.copy()
+        keep = np.ones(len(xy), bool)
+        if domain is not None:
+            keep &= shapely.contains_xy(domain, xy[:, 0], xy[:, 1])
+        if surf is not None:
+            road = surf.top(xy, ground, tol=3.0)  # on a road's shoulder: stand on it
+            on = np.isfinite(road)
+            z[on] = road[on] - 0.05
+            keep &= ~np.isfinite(surf.top(xy, z, tol=1.0, shoulders=False))  # never on the lanes
+        if keep.sum() < 2:
+            continue
+        T = tangents(xy, False)
+        L = np.column_stack([-T[:, 1], T[:, 0]])
+        mb = rail if which == "rail" else concrete
+        for a, b in _runs(keep):
+            if b - a < 2:
+                continue
+            count += 1
+            p, zz, l, m = xy[a:b], z[a:b], L[a:b], b - a
+            left, right = p + l * thick / 2, p - l * thick / 2
+            s = cumlen(p)
+            faces = (  # (bottom/top edge points, wanted normal)
+                ((left, zz - 0.15), (left, zz + height), np.column_stack([l, np.zeros(m)])),
+                ((right, zz + height), (right, zz - 0.15), np.column_stack([-l, np.zeros(m)])),
+                ((left, zz + height), (right, zz + height), np.tile([0, 0, 1.0], (m, 1))),
+            )
+            for (p0, z0), (p1, z1), want in faces:
+                pos = np.empty((m, 2, 3))
+                pos[:, 0, :2], pos[:, 1, :2] = p0, p1
+                pos[:, 0, 2], pos[:, 1, 2] = z0, z1
+                pos = pos.reshape(-1, 3)
+                tris = orient_tris(pos, strip_indices(m, 2), np.repeat(want, 2, axis=0)[strip_indices(m, 2)[:, 0]])
+                uv = np.empty((m, 2, 2))
+                uv[:, :, 0] = (s / 4.0)[:, None]
+                uv[:, 0, 1], uv[:, 1, 1] = (0.0, 1.0)
+                mb.add(pos, uv.reshape(-1, 2), tris, np.repeat(want, 2, axis=0))
+    return count
+
+
 def _struct_closed(ln: RoadLine) -> np.ndarray:
     st = ln.st()
     return np.concatenate([st, st[:1]]) if ln.closed else st
@@ -367,11 +455,12 @@ TUNNEL_HEIGHT = 5.6
 
 
 def build_structures(ln: RoadLine, model: TerrainModel, concrete: MeshBuilder, solid: MeshBuilder,
-                     rails: MeshBuilder):
+                     rails: MeshBuilder, skip_fn=None):
     """Bridge decks (fascia + underside), parapets and pillars; tunnel walls and ceiling.
 
     concrete: visual-only concrete; solid: concrete with collision (pillars, tunnel walls);
-    rails: parapet walls with collision.
+    rails: parapet walls with collision. skip_fn(xy, z): where not to put a parapet (e.g. on
+    another road that meets or runs alongside the deck).
     """
     st = _struct_closed(ln)
     if not st.any():
@@ -396,7 +485,7 @@ def build_structures(ln: RoadLine, model: TerrainModel, concrete: MeshBuilder, s
                     out = np.append(L[i] * sign, 0)
                     _quad(concrete, [*p0, zt[0]], [*p1, zt[1]], [*p1, zb[1]], [*p0, zb[0]], out)
                 _quad(concrete, [*lo[i], zb[0]], [*lo[j], zb[1]], [*ro[j], zb[1]], [*ro[i], zb[0]], -up)
-            build_walls(ln, rails, height=1.0, thick=0.3, only=(st > 0))
+            build_walls(ln, rails, height=1.0, thick=0.3, only=(st > 0), skip_fn=skip_fn)
             # pillars every ~30 m where the deck is well above the ground
             be = min(b, n - 1)
             # taller bridges get fewer, thicker piers (30 m spans when low, up to 150 m when very high)
@@ -438,6 +527,13 @@ def build_structures(ln: RoadLine, model: TerrainModel, concrete: MeshBuilder, s
     return count
 
 
+def _key_runs(keys):
+    """(start, end) of runs of equal values."""
+    cuts = np.nonzero(np.diff(keys))[0] + 1
+    b = np.concatenate([[0], cuts, [len(keys)]])
+    return list(zip(b[:-1], b[1:]))
+
+
 def _runs(mask):
     out, start = [], None
     for i, m in enumerate(mask):
@@ -458,6 +554,16 @@ def orient_tris(pos, tris, want):
     tris = tris.copy()
     tris[flip] = tris[flip][:, [0, 2, 1]]
     return tris
+
+
+def merged(*mbs: MeshBuilder) -> MeshBuilder:
+    """One MeshBuilder holding the triangles of several."""
+    out = MeshBuilder()
+    for mb in mbs:
+        if not mb.empty():
+            pos, uv, nrm, idx = mb.arrays()
+            out.add(pos, uv, idx, nrm)
+    return out
 
 
 class MeshTop:

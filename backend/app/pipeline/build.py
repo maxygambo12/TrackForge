@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
-import shapely
 from PIL import Image, ImageDraw
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
@@ -33,7 +32,7 @@ from .furniture import build_furniture
 from . import package as PK
 from . import textures as TX
 from .meshutil import MeshBuilder, grid_chunks, submesh
-from .network import Network, area_mode, road_mode, road_mode_with_side_roads, road_samples
+from .network import Network, area_mode, road_mode_with_side_roads, road_samples, road_surface
 from .scene import Dummy, Material, Mesh, Scene, Texture, dummy_matrix, vertex_normals
 
 STEPS = [
@@ -173,8 +172,8 @@ class Builder:
         ways = [] if self.offline else roads_in_bbox(
             bbox, max_tiles=400, tile_filter=lambda w, s, e, n: dom_ll_prep.intersects(box(w, s, e, n)))
         feats = None
-        if (opt.buildings or opt.trees or opt.street_furniture) and not self.offline:
-            self.p("osm", 0.6, "Downloading buildings and vegetation")
+        if (opt.buildings or opt.trees or opt.street_furniture or opt.walls) and not self.offline:
+            self.p("osm", 0.6, "Downloading buildings, vegetation and barriers")
             try:
                 feats = fetch_features(bbox)
             except Exception as ex:  # objects are optional; don't fail the build
@@ -200,8 +199,9 @@ class Builder:
             if opt.side_roads:
                 self.p("elevation", 0.85, "Adding side roads inside the corridor")
                 net = road_mode_with_side_roads(req.path, ways, self.proj, hm, domain, structures=opt.bridges)
-            else:
-                net = road_mode(req.path, ways, self.proj, hm, structures=opt.bridges)
+            else:  # the route alone, plus the other carriageway wherever it is a divided road
+                net = road_mode_with_side_roads(req.path, ways, self.proj, hm, domain, structures=opt.bridges,
+                                                carriageways_only=True)
         else:
             net = area_mode(req.polygon, ways, self.proj, hm, structures=opt.bridges)
             domain = unary_union([domain, G_road_band(net, 25.0)])
@@ -258,12 +258,16 @@ class Builder:
 
         # 04 Roads -------------------------------------------------------------
         self.p("roads", 0.1, "Sweeping road ribbons")
-        self.material("road_asphalt", "asphalt.dds", TX.asphalt(), ksAmbient=0.4, ksDiffuse=0.45)
         self.material("road_asphalt_plain", "asphalt_plain.dds", TX.asphalt(center_line=False), ksAmbient=0.4, ksDiffuse=0.45)
         self.material("road_shoulder", "shoulder.dds", TX.shoulder(), ksAmbient=0.4, ksDiffuse=0.45)
-        road_mb, sh_mb, j_mb = G.build_road_surfaces(net)
-        pos, uv, nrm, idx = road_mb.arrays()
-        self.add_mesh("1ROAD_surface", "road_asphalt", pos, uv, idx, nrm, cast_shadows=False)
+        roads_mb, sh_mb, j_mb = G.build_road_surfaces(net)
+        for key, mb in sorted(roads_mb.items()):  # one material per lane marking (lanes, one-way)
+            lanes, oneway = key // 2, bool(key % 2)
+            mat = f"road_asphalt_{lanes}{'o' if oneway else ''}"
+            self.material(mat, f"asphalt_{lanes}{'o' if oneway else ''}.dds", TX.asphalt(lanes=lanes, oneway=oneway),
+                          ksAmbient=0.4, ksDiffuse=0.45)
+            pos, uv, nrm, idx = mb.arrays()
+            self.add_mesh(f"1ROAD_surface_{lanes}{'o' if oneway else ''}", mat, pos, uv, idx, nrm, cast_shadows=False)
         pos, uv, nrm, idx = sh_mb.arrays()
         self.add_mesh("1ROAD_shoulder", "road_shoulder", pos, uv, idx, nrm, cast_shadows=False)
         if not j_mb.empty():
@@ -273,28 +277,28 @@ class Builder:
             self.p("roads", 0.45, "Building bridges and tunnels")
             self.material("concrete", "concrete.dds", TX.concrete(), ksAmbient=0.45, ksDiffuse=0.5)
             c_mb, s_mb, r_mb = MeshBuilder(), MeshBuilder(), MeshBuilder()
-            n_struct = sum(G.build_structures(ln, model, c_mb, s_mb, r_mb) for ln in net.lines)
+            surf = road_surface(net)
+            # no parapet where another road meets or runs alongside the deck at the same level
+            n_struct = sum(G.build_structures(
+                ln, model, c_mb, s_mb, r_mb,
+                skip_fn=lambda pts, z, li=li: np.isfinite(surf.top(pts, z, exclude=li, tol=1.0)))
+                for li, ln in enumerate(net.lines))
             for name, mb in (("bridge_deck", c_mb), ("1WALL_structure", s_mb), ("1WALL_parapet", r_mb)):
                 pos, uv, nrm, idx = mb.arrays()
                 self.add_mesh(name, "concrete", pos, uv, idx, nrm, cast_shadows=True)
             self.stats["bridges_tunnels"] = int(n_struct)
         if opt.walls:
-            self.p("roads", 0.6, "Adding walls")
+            # barriers only where OpenStreetMap maps them (guard rails, jersey barriers, walls)
+            barriers = [(self.proj.fwd_pts(np.asarray(ls.coords)), kind) for ls, kind in (feats.barriers if feats else [])]
+            self.p("roads", 0.6, f"Adding {len(barriers)} mapped barriers")
             self.material("wall_guardrail", "guardrail.dds", TX.guardrail(), ksAmbient=0.4, ksDiffuse=0.5, ksSpecular=0.2, ksSpecularEXP=20)
-            w_mb = MeshBuilder()
-            # walls get gaps wherever another road (or a junction) is close by
-            bands = [LineString(np.vstack([ln.xy, ln.xy[:1]]) if ln.closed else ln.xy)
-                     .buffer(float(ln.hw.max()) + G.SHOULDER + 4.0) for ln in net.lines]
-            tree = shapely.STRtree(bands)
-            jgap = unary_union([Point(xy).buffer(r + 6) for xy, _, r in net.junctions]) if net.junctions else None
-            for i, ln in enumerate(net.lines):
-                near = [bands[j] for j in tree.query(bands[i]) if j != i]
-                parts = near + ([jgap] if jgap is not None else [])
-                gap = unary_union(parts) if parts else None
-                skip = (lambda pts, gap=gap: shapely.contains_xy(gap, pts[:, 0], pts[:, 1])) if gap is not None else None
-                G.build_walls(ln, w_mb, skip)
-            pos, uv, nrm, idx = w_mb.arrays()
-            self.add_mesh("1WALL_rail", "wall_guardrail", pos, uv, idx, nrm, cast_shadows=True)
+            self.material("concrete", "concrete.dds", TX.concrete(), ksAmbient=0.45, ksDiffuse=0.5)
+            rail_mb, conc_mb = MeshBuilder(), MeshBuilder()
+            self.stats["barriers"] = G.build_barriers(barriers, net, model, rail_mb, conc_mb, domain=domain)
+            for name, mat, mb in (("1WALL_rail", "wall_guardrail", rail_mb), ("1WALL_barrier", "concrete", conc_mb)):
+                if not mb.empty():
+                    pos, uv, nrm, idx = mb.arrays()
+                    self.add_mesh(name, mat, pos, uv, idx, nrm, cast_shadows=True)
         self.stats["road_length_m"] = float(sum(ln.length for ln in net.lines))
         self.p("roads", 1.0, f"{self.stats['road_length_m'] / 1000:.2f} km of road")
 

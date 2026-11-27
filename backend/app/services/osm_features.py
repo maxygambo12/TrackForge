@@ -1,4 +1,4 @@
-"""Buildings and vegetation areas from Overpass, cached per (rounded) bbox."""
+"""Buildings, vegetation, street furniture and road barriers from Overpass, cached per bbox."""
 from __future__ import annotations
 
 import hashlib
@@ -39,9 +39,12 @@ class Features:
     tree_points: list[Point]
     tree_rows: list[LineString]
     furniture: list[tuple[float, float, str, dict]] = field(default_factory=list)  # lon, lat, kind, tags
+    barriers: list[tuple[LineString, str]] = field(default_factory=list)  # lon/lat line, barrier kind
 
 
 FURNITURE = {"traffic_signals", "stop", "give_way", "street_lamp", "crossing", "bus_stop"}
+# barriers that line roads (fences, hedges and the like are property boundaries: not modelled)
+BARRIERS = {"guard_rail", "jersey_barrier", "concrete_block", "wall", "retaining_wall"}
 
 
 def _num(v) -> float | None:
@@ -56,7 +59,7 @@ def _num(v) -> float | None:
 def _query(bbox) -> dict:
     w, s, e, n = (round(v, 4) for v in bbox)
     key = hashlib.sha1(f"{w},{s},{e},{n}".encode()).hexdigest()[:16]
-    path = CACHE / f"feat3_{key}.json"  # v3: building:part + street furniture
+    path = CACHE / f"feat4_{key}.json"  # v4: + road barriers
     if path.exists():
         return json.loads(path.read_text("utf-8"))
     b = f"({s},{w},{n},{e})"
@@ -69,6 +72,7 @@ def _query(bbox) -> dict:
         f'way["leisure"~"^(park|garden|nature_reserve)$"]{b};'
         f'node["natural"="tree"]{b};'
         f'node["highway"~"^(traffic_signals|stop|give_way|street_lamp|crossing|bus_stop)$"]{b};'
+        f'way["barrier"~"^(guard_rail|jersey_barrier|concrete_block|wall|retaining_wall)$"]{b};'
         ");out body geom;"
     )
     data = _query_raw(q)
@@ -87,6 +91,7 @@ def fetch_features(bbox) -> Features:
     points: list[Point] = []
     rows: list[LineString] = []
     furniture: list = []
+    barriers: list = []
 
     def classify(tags) -> float | None:
         if tags.get("landuse") in TREE_LANDUSE or tags.get("natural") in ("wood",):
@@ -109,6 +114,10 @@ def fetch_features(bbox) -> Features:
         polys: list[Polygon] = []
         if t == "way" and el.get("geometry"):
             ring = _ring(el["geometry"])
+            if tags.get("barrier") in BARRIERS and "building" not in tags:
+                if len(ring) >= 2:
+                    barriers.append((LineString(ring), tags["barrier"]))
+                continue
             if tags.get("natural") == "tree_row":
                 if len(ring) >= 2:
                     rows.append(LineString(ring))
@@ -149,4 +158,4 @@ def fetch_features(bbox) -> Features:
             d = classify(tags)
             if d:
                 areas.extend((p, d) for p in polys)
-    return Features(buildings, areas, points, rows, furniture)
+    return Features(buildings, areas, points, rows, furniture, barriers)

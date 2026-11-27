@@ -22,7 +22,10 @@ def _rgb(base, noise, amp) -> Image.Image:
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
 
 
-def asphalt(center_line: bool = True) -> Image.Image:
+def asphalt(center_line: bool = True, lanes: int = 2, oneway: bool = False) -> Image.Image:
+    """Road surface across the full carriageway width (u 0..1), repeating every
+    ROAD_TEX_LENGTH_M along it: solid edge lines, and a divider between every lane: dashed,
+    except the centre of a two-way road with 4+ lanes (solid). center_line=False: plain."""
     w, h = 512, 1024
     img = _rgb((68, 68, 70), _noise(h, w, 1, (1, 2, 8, 64), (0.4, 0.3, 0.2, 0.1)), 46)
     d = ImageDraw.Draw(img)
@@ -30,9 +33,13 @@ def asphalt(center_line: bool = True) -> Image.Image:
     # solid edge lines (~0.15 m on a 7 m road)
     for u0 in (0.035, 0.945):
         d.rectangle([int(u0 * w), 0, int((u0 + 0.02) * w), h], fill=white)
-    if center_line:
-        # 4.5 m dash, 7.5 m gap along a 12 m repeat
-        d.rectangle([int(0.49 * w), 0, int(0.51 * w), int(h * 4.5 / ROAD_TEX_LENGTH_M)], fill=white)
+    if center_line and lanes > 1:
+        lo, hi = 0.055, 0.945  # between the edge lines
+        dash = int(h * 4.5 / ROAD_TEX_LENGTH_M)  # 4.5 m dash, 7.5 m gap along a 12 m repeat
+        for k in range(1, lanes):
+            u = lo + (hi - lo) * k / lanes
+            solid = not oneway and lanes >= 4 and 2 * k == lanes
+            d.rectangle([int((u - 0.01) * w), 0, int((u + 0.01) * w), h if solid else dash], fill=white)
     return img.filter(ImageFilter.GaussianBlur(0.6))
 
 

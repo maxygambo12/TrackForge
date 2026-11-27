@@ -13,7 +13,7 @@ const OPTION_LABELS: { key: keyof Options; label: string; hint: string }[] = [
   { key: "street_furniture", label: "Traffic lights & signs", hint: "Signals, stop signs, lamps, zebra crossings" },
   { key: "trees", label: "Trees", hint: "Scattered over forest and parks" },
   { key: "satellite", label: "Satellite ground texture", hint: "Draped over the terrain" },
-  { key: "walls", label: "Guardrails / walls", hint: "Along the road edges" },
+  { key: "walls", label: "Guardrails / walls", hint: "Where OpenStreetMap maps barriers" },
 ];
 
 function Step({ n, title, children }: { n: string; title: string; children: ReactNode }) {
