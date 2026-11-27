@@ -256,14 +256,20 @@ def build_structures(ln: RoadLine, model: TerrainModel, concrete: MeshBuilder, s
             build_walls(ln, rails, height=1.0, thick=0.3, only=(st > 0))
             # pillars every ~30 m where the deck is well above the ground
             be = min(b, n - 1)
+            # taller bridges get fewer, thicker piers (30 m spans when low, up to 150 m when very high)
+            ground = model.natural_fn(xy[a:be + 1])
+            clear = float(np.max(h[a:be + 1] - DECK_DEPTH - ground))
+            span = float(np.clip(clear * 1.2, 30.0, 150.0))
+            last = -1e9
             for k in range(a, be + 1):
-                if (s[k] - s[a]) % 30.0 >= 2.0 or s[k] - s[a] < 10 or s[be] - s[k] < 10:
+                if s[k] - s[a] < 10 or s[be] - s[k] < 10 or s[k] - last < span:
                     continue
-                gz = float(model.natural_fn(xy[k:k + 1])[0])
+                gz = float(ground[k - a])
                 top = h[k] - DECK_DEPTH
                 if top - gz < 2.0:
                     continue
-                c, r = xy[k], 0.75
+                last = s[k]
+                c, r = xy[k], float(np.clip(0.75 + 0.03 * (top - gz), 0.75, 4.0))
                 tdir, ndir = T[k], L[k]
                 corners = [c + tdir * r + ndir * r, c - tdir * r + ndir * r, c - tdir * r - ndir * r,
                            c + tdir * r - ndir * r]
