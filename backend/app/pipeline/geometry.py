@@ -26,8 +26,18 @@ class TerrainModel:
 
     def __init__(self, natural_fn, samples: np.ndarray):
         self.natural_fn = natural_fn
+        if samples.shape[1] > 5:
+            kind = samples[:, 5]
+            caps = samples[kind == 1]  # bridge decks: terrain only has to stay below them
+            samples = samples[kind == 0]  # tunnels don't touch the terrain at all
+        else:
+            caps = np.zeros((0, samples.shape[1]))
+        if len(samples) == 0:  # e.g. a road that is all bridge: keep a far-away dummy
+            samples = np.array([[1e7, 1e7, 0.0, 1.0, -1.0] + [0.0] * (samples.shape[1] - 5)])
         self.samples = samples
         self.tree = cKDTree(samples[:, :2])
+        self.caps = caps
+        self.cap_tree = cKDTree(caps[:, :2]) if len(caps) else None
         self.max_reach = float(samples[:, 3].max() + SHOULDER + BLEND)
 
     def road_info(self, xy):
@@ -35,18 +45,56 @@ class TerrainModel:
         s = self.samples[i]
         return d, s[:, 2], s[:, 3]
 
-    def height(self, xy: np.ndarray) -> np.ndarray:
+    def height(self, xy: np.ndarray, k: int = 64, chunk: int = 8000) -> np.ndarray:
+        """Terrain height.
+
+        * Under roads it is kept below EVERY road surface covering the point (not just the
+          nearest one), so roads at different levels never get buried.
+        * Beside roads, the slope blends from all nearby roads at once (inverse-distance
+          weights per road), so on switchbacks the ground meets each road at its own height.
+        """
+        xy = np.asarray(xy, float)
         nat = self.natural_fn(xy)
-        d, hr, hw = self.road_info(xy)
-        edge = hw + SHOULDER
         h = nat.copy()
-        t = np.clip((d - (hw - 0.5)) / (SHOULDER + 0.5), 0, 1)
-        inner = d <= edge
-        h[inner] = (hr - UNDER + (UNDER - 0.06) * t)[inner]
-        blend = (d > edge) & (d < edge + BLEND)
-        f = np.clip((d - edge) / BLEND, 0, 1)
-        f = f * f * (3 - 2 * f)
-        h[blend] = ((hr - 0.06) * (1 - f) + nat * f)[blend]
+        k = min(k, len(self.samples))
+        for a in range(0, len(xy), chunk):
+            sl = slice(a, a + chunk)
+            d, i = self.tree.query(xy[sl], k=k, distance_upper_bound=self.max_reach)
+            d, i = d.reshape(len(d), -1), i.reshape(len(i), -1)
+            valid = np.isfinite(d)
+            s = self.samples[np.where(valid, i, 0)]
+            hr, hw = s[..., 2], s[..., 3]
+            rid = s[..., 4] if s.shape[-1] > 4 else np.zeros_like(hr)
+            edge = hw + SHOULDER
+            t = np.clip((d - (hw - 0.5)) / (SHOULDER + 0.5), 0, 1)
+            under = hr - UNDER + (UNDER - 0.06) * t
+            covered = valid & (d <= edge + 0.3)  # tolerance: samples are 1 m apart
+            any_cov = covered.any(1)
+            h_under = np.where(covered, under, np.inf).min(1)
+            # per road, keep only its nearest sample (rows are sorted by distance)
+            same = rid[:, :, None] == rid[:, None, :]
+            first = ~np.any(np.tril(same, -1), axis=2) & valid
+            gap = np.maximum(d - edge, 0.0)
+            near = first & (gap < BLEND)
+            f = np.clip(gap / BLEND, 0, 1)
+            f = f * f * (3 - 2 * f)
+            cand = (hr - 0.06) * (1 - f) + nat[sl, None] * f
+            w = np.where(near, 1.0 / (gap + 0.5) ** 2, 0.0)
+            wsum = w.sum(1)
+            blend = ~any_cov & (wsum > 0)
+            hs = h[sl]
+            hb = (w * cand).sum(1) / np.maximum(wsum, 1e-12)
+            hs[blend] = hb[blend]
+            hs[any_cov] = h_under[any_cov]
+            if self.cap_tree is not None:  # never above a bridge deck's underside
+                cd, ci = self.cap_tree.query(xy[sl], k=min(16, len(self.caps)), distance_upper_bound=40.0)
+                cd, ci = cd.reshape(len(cd), -1), ci.reshape(len(ci), -1)
+                cv = np.isfinite(cd)
+                c = self.caps[np.where(cv, ci, 0)]
+                inside = cv & (cd <= c[..., 3] + SHOULDER + 1.5)
+                cap = np.where(inside, c[..., 2] - DECK_DEPTH - 0.4, np.inf).min(1)
+                hs = np.minimum(hs, cap)
+            h[sl] = hs
         return h
 
 
@@ -105,14 +153,19 @@ def build_road(ln: RoadLine, road: MeshBuilder, shoulder: MeshBuilder):
         shoulder.add(p.reshape(-1, 3), q.reshape(-1, 2), strip_indices(n, 2))
 
 
-def build_walls(ln: RoadLine, walls: MeshBuilder, skip_fn=None, height=0.8, thick=0.18):
-    """Low guardrail-style walls just beyond each shoulder. skip_fn(xy)->bool mask of gaps."""
+def build_walls(ln: RoadLine, walls: MeshBuilder, skip_fn=None, height=0.8, thick=0.18, only=None):
+    """Low guardrail-style walls just beyond each shoulder.
+
+    skip_fn(xy) -> bool mask of gaps; only: per-section bool mask restricting walls to it.
+    """
     xy, h, hw, T, s = _closed_arrays(ln)
     n = len(xy)
     for side in (1, -1):
         base = fix_folds(_offset(xy, T, side * (hw + SHOULDER + 0.3)), T)
         outer = fix_folds(_offset(xy, T, side * (hw + SHOULDER + 0.3 + thick)), T)
         keep = np.ones(n, bool) if skip_fn is None else ~skip_fn(base)
+        if only is not None:
+            keep &= only
         z0 = h - 0.15
         z1 = h + height
         # cross-section columns: inner-bottom, inner-top, outer-top, outer-bottom
@@ -145,6 +198,97 @@ def build_walls(ln: RoadLine, walls: MeshBuilder, skip_fn=None, height=0.8, thic
                 walls.add(pos, uv.reshape(-1, 2), tris, nrm)
 
 
+def _struct_closed(ln: RoadLine) -> np.ndarray:
+    st = ln.st()
+    return np.concatenate([st, st[:1]]) if ln.closed else st
+
+
+def _quad(mb: MeshBuilder, a, b, c, d, want, u_len=4.0, v_len=4.0):
+    """Planar quad a-b-c-d with planar-projected UVs (metres / texture tile)."""
+    pts = np.array([a, b, c, d], float)
+    e1 = pts[1] - pts[0]
+    e1 /= max(np.linalg.norm(e1), 1e-9)
+    nrm = np.cross(pts[1] - pts[0], pts[3] - pts[0])
+    nrm /= max(np.linalg.norm(nrm), 1e-9)
+    e2 = np.cross(nrm, e1)
+    uv = np.column_stack([(pts - pts[0]) @ e1 / u_len, (pts - pts[0]) @ e2 / v_len])
+    tris = np.array([[0, 1, 2], [0, 2, 3]])
+    if np.dot(nrm, want) < 0:
+        tris = tris[:, [0, 2, 1]]
+        nrm = -nrm
+    mb.add(pts, uv, tris, np.tile(nrm, (4, 1)))
+
+
+DECK_DEPTH = 1.2
+TUNNEL_HEIGHT = 5.6
+
+
+def build_structures(ln: RoadLine, model: TerrainModel, concrete: MeshBuilder, solid: MeshBuilder,
+                     rails: MeshBuilder):
+    """Bridge decks (fascia + underside), parapets and pillars; tunnel walls and ceiling.
+
+    concrete: visual-only concrete; solid: concrete with collision (pillars, tunnel walls);
+    rails: parapet walls with collision.
+    """
+    st = _struct_closed(ln)
+    if not st.any():
+        return 0
+    xy, h, hw, T, s, le, re, lo, ro = road_edges(ln)
+    n = len(xy)
+    up = np.array([0, 0, 1.0])
+    count = 0
+    for a, b in _runs(st > 0):
+        if b - a < 2:
+            continue
+        code = int(np.bincount(st[a:b]).argmax())
+        count += 1
+        L = np.column_stack([-T[:, 1], T[:, 0]])
+        if code == 1:  # ---- bridge
+            for i in range(a, min(b, n - 1)):
+                j = i + 1
+                zt = [h[i] - 0.04, h[j] - 0.04]
+                zb = [h[i] - DECK_DEPTH, h[j] - DECK_DEPTH]
+                for edge, sign in ((lo, 1), (ro, -1)):
+                    p0, p1 = edge[i], edge[j]
+                    out = np.append(L[i] * sign, 0)
+                    _quad(concrete, [*p0, zt[0]], [*p1, zt[1]], [*p1, zb[1]], [*p0, zb[0]], out)
+                _quad(concrete, [*lo[i], zb[0]], [*lo[j], zb[1]], [*ro[j], zb[1]], [*ro[i], zb[0]], -up)
+            build_walls(ln, rails, height=1.0, thick=0.3, only=(st > 0))
+            # pillars every ~30 m where the deck is well above the ground
+            be = min(b, n - 1)
+            for k in range(a, be + 1):
+                if (s[k] - s[a]) % 30.0 >= 2.0 or s[k] - s[a] < 10 or s[be] - s[k] < 10:
+                    continue
+                gz = float(model.natural_fn(xy[k:k + 1])[0])
+                top = h[k] - DECK_DEPTH
+                if top - gz < 2.0:
+                    continue
+                c, r = xy[k], 0.75
+                tdir, ndir = T[k], L[k]
+                corners = [c + tdir * r + ndir * r, c - tdir * r + ndir * r, c - tdir * r - ndir * r,
+                           c + tdir * r - ndir * r]
+                for q in range(4):
+                    p0, p1 = corners[q], corners[(q + 1) % 4]
+                    out = np.append((p0 + p1) / 2 - c, 0)
+                    _quad(solid, [*p0, top], [*p1, top], [*p1, gz - 0.5], [*p0, gz - 0.5], out)
+        else:  # ---- tunnel
+            off = hw + SHOULDER + 0.3
+            wl = fix_folds(_offset(xy, T, off), T)
+            wr = fix_folds(_offset(xy, T, -off), T)
+            for i in range(a, min(b, n - 1)):
+                j = i + 1
+                z0 = [h[i] - 0.2, h[j] - 0.2]
+                z1 = [h[i] + TUNNEL_HEIGHT, h[j] + TUNNEL_HEIGHT]
+                for wall, sign in ((wl, 1), (wr, -1)):
+                    inward = np.append(-L[i] * sign, 0)
+                    _quad(solid, [*wall[i], z0[0]], [*wall[j], z0[1]], [*wall[j], z1[1]], [*wall[i], z1[0]], inward)
+                _quad(concrete, [*wl[i], z1[0]], [*wl[j], z1[1]], [*wr[j], z1[1]], [*wr[i], z1[0]], -up)
+                # roof slab top (seen from outside where the hill is thin)
+                _quad(concrete, [*wl[i], z1[0] + 0.6], [*wl[j], z1[1] + 0.6], [*wr[j], z1[1] + 0.6],
+                      [*wr[i], z1[0] + 0.6], up)
+    return count
+
+
 def _runs(mask):
     out, start = [], None
     for i, m in enumerate(mask):
@@ -167,17 +311,21 @@ def orient_tris(pos, tris, want):
     return tris
 
 
-def build_junctions(net: Network, mb: MeshBuilder, segs: int = 20):
-    for xy, hgt, rad in net.junctions:
-        ang = np.linspace(0, 2 * math.pi, segs, endpoint=False)
-        ring = np.column_stack([xy[0] + rad * np.cos(ang), xy[1] + rad * np.sin(ang)])
-        pts = np.vstack([xy[None, :], ring])
-        pos = np.column_stack([pts, np.full(len(pts), hgt + 0.025)])
+def build_junctions(net: Network, mb: MeshBuilder):
+    """Junction pads that tilt with the roads meeting there (see network.junction_pads)."""
+    from .network import junction_pads
+
+    for c, ch, rim, rh in junction_pads(net):
+        segs = len(rim)
+        pts = np.vstack([c[None, :], rim])
+        pos = np.column_stack([pts, np.concatenate([[ch], rh])])
         i = np.arange(segs)
-        tris = np.column_stack([np.zeros(segs, int), 1 + i, 1 + (i + 1) % segs])  # CCW
-        uv = np.column_stack([0.5 + 0.0 * pts[:, 0], (pts[:, 1] - xy[1]) / ROAD_TEX_LENGTH_M])
-        uv[:, 0] = 0.25 + 0.25 * (pts[:, 0] - xy[0]) / max(rad, 1)  # sample lane area, avoid lines
-        mb.add(pos, uv, tris, np.tile([0, 0, 1.0], (len(pts), 1)))
+        tris = np.column_stack([np.zeros(segs, int), 1 + i, 1 + (i + 1) % segs])  # CCW from above
+        rad = max(np.linalg.norm(rim[0] - c), 1.0)
+        uv = np.column_stack([0.25 + 0.25 * (pts[:, 0] - c[0]) / rad,  # lane area of the texture, no lines
+                              (pts[:, 1] - c[1]) / ROAD_TEX_LENGTH_M])
+        from .scene import vertex_normals
+        mb.add(pos, uv, tris, vertex_normals(pos, tris))
 
 
 # ------------------------------------------------------------------ terrain mesh

@@ -12,6 +12,9 @@ export interface Options {
   satellite: boolean;
   walls: boolean;
   side_roads: boolean;
+  fill_buildings: boolean;
+  bridges: boolean;
+  street_furniture: boolean;
 }
 
 interface State {
@@ -157,7 +160,10 @@ export const useStore = create<State>((set, get) => {
     areaRoads: null,
     areaLoading: false,
     name: "",
-    options: { buildings: true, trees: true, satellite: true, walls: false, side_roads: true },
+    options: {
+      buildings: true, trees: true, satellite: true, walls: false, side_roads: true,
+      fill_buildings: true, bridges: true, street_furniture: true,
+    },
     toast: null,
 
     setTab: (tab) => set({ tab }),

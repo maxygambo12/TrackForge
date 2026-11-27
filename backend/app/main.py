@@ -58,6 +58,9 @@ class OptionsModel(BaseModel):
     satellite: bool = True
     walls: bool = False
     side_roads: bool = True
+    fill_buildings: bool = True
+    bridges: bool = True
+    street_furniture: bool = True
 
 
 class BuildModel(BaseModel):

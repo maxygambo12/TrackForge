@@ -131,6 +131,19 @@ export default function Preview3D() {
       (err) => setStatus(`Couldn't load the preview: ${(err as Error).message ?? err}`),
     );
 
+    if (import.meta.env.DEV) {
+      // dev-only hook for automated UI tests: aim the camera programmatically
+      (window as unknown as { __tfView?: unknown }).__tfView = {
+        look: (pos: number[], target: number[]) => {
+          camera.position.set(pos[0], pos[1], pos[2]);
+          controls.target.set(target[0], target[1], target[2]);
+          camera.near = 0.05;
+          camera.updateProjectionMatrix();
+          controls.update();
+          renderer.render(scene, camera);
+        },
+      };
+    }
     let raf = 0;
     const loop = () => {
       raf = requestAnimationFrame(loop);

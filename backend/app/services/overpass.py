@@ -54,21 +54,43 @@ def _query(bbox: tuple[float, float, float, float]) -> dict:
     )
 
 
+# Public Overpass servers. The main one is fastest but has outages; mirrors take over.
+MIRRORS = [
+    OVERPASS_URL,
+    "https://overpass.private.coffee/api/interpreter",
+    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+]
+_preferred = [0]  # index of the mirror that answered last
+
+
 def _query_raw(q: str) -> dict:
-    last_err: Exception | None = None
-    for attempt in range(5):
-        try:
-            r = session.post(OVERPASS_URL, data={"data": q}, timeout=150)
-            if r.status_code in (429, 504):
-                last_err = OverpassError(f"Overpass busy (HTTP {r.status_code})")
-                time.sleep(3 + attempt * 4)
+    """Run an Overpass query, failing over between mirrors (last good mirror first)."""
+    order = list(dict.fromkeys([_preferred[0]] + list(range(len(MIRRORS)))))
+    errors = []
+    for rnd in range(2):
+        for mi in order:
+            url = MIRRORS[mi]
+            try:
+                r = session.post(url, data={"data": q}, timeout=(8, 180))
+            except Exception as ex:  # unreachable / timed out: next mirror
+                errors.append(f"{url.split('/')[2]}: {type(ex).__name__}")
                 continue
-            r.raise_for_status()
-            return r.json()
-        except Exception as ex:  # network hiccup: retry
-            last_err = ex
-            time.sleep(1 + attempt * 2)
-    raise OverpassError(f"Overpass request failed: {last_err}")
+            if r.status_code in (429, 502, 503, 504):
+                errors.append(f"{url.split('/')[2]}: HTTP {r.status_code}")
+                continue
+            if r.status_code >= 400:
+                errors.append(f"{url.split('/')[2]}: HTTP {r.status_code}")
+                continue
+            try:
+                data = r.json()
+            except ValueError:  # HTML error page
+                errors.append(f"{url.split('/')[2]}: bad response")
+                continue
+            _preferred[0] = mi
+            return data
+        time.sleep(3 + rnd * 5)
+    raise OverpassError("All Overpass servers failed: " + "; ".join(errors[-4:]))
 
 
 def _tile(ix: int, iy: int) -> list[dict]:

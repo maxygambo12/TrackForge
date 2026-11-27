@@ -8,6 +8,9 @@ import WaypointList from "./WaypointList";
 const OPTION_LABELS: { key: keyof Options; label: string; hint: string }[] = [
   { key: "side_roads", label: "All roads in the corridor", hint: "Side streets inside the width, joined to your road" },
   { key: "buildings", label: "Buildings", hint: "Real footprints, heights and roof shapes" },
+  { key: "fill_buildings", label: "Fill in missing buildings", hint: "Satellite-detected footprints where OSM has none" },
+  { key: "bridges", label: "Bridges & tunnels", hint: "Decks, pillars and parapets; tunnels through hills" },
+  { key: "street_furniture", label: "Traffic lights & signs", hint: "Signals, stop signs, lamps, zebra crossings" },
   { key: "trees", label: "Trees", hint: "Scattered over forest and parks" },
   { key: "satellite", label: "Satellite ground texture", hint: "Draped over the terrain" },
   { key: "walls", label: "Guardrails / walls", hint: "Along the road edges" },

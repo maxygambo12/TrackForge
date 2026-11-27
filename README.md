@@ -64,6 +64,9 @@ Restart `start.bat` after editing `.env`; Vite reads it only at startup. The Map
 4. **Options:**
    - **All roads in the corridor** (on by default): every drivable street inside the width slider's corridor is modelled and joined to your road at seamless junctions.
    - **Buildings:** real OSM footprints and `building:part` sections at their tagged heights (`height`, `building:levels`, `min_height`, `roof:shape`, `roof:height`). Houses get gabled or hipped roofs, and facades match the building type. With satellite imagery, every roof is textured with its actual roof from the photo.
+   - **Fill in missing buildings** (on by default): adds footprints from [Overture Maps](https://overturemaps.org/). Overture merges OSM with machine-learned footprints detected from satellite imagery (Microsoft and Google building datasets). Only footprints that don't overlap an OSM building are added.
+   - **Bridges & tunnels** (on by default): OSM `bridge=*` sections get straight decks between their abutments instead of following the valley floor. A bridge over another road rises to 5.5 m clearance with 7% approach ramps. Each bridge has a concrete deck, parapet walls (with collision) and pillars down to the ground, and the terrain stays below the deck. `tunnel=*` sections run straight between portals, inside walls with a ceiling.
+   - **Traffic lights & signs** (on by default): OSM traffic signals (one pole and head per direction, facing approaching traffic), stop, give-way and bus-stop signs, street lamps (plus automatic lamps every 35 m on roads tagged `lit=yes`) and zebra crossings painted across the road. Poles have collision.
    - **Trees**, **satellite ground texture** and **guardrails/walls**.
 5. **Preview** builds the meshes and opens a three.js 3D viewer. **Build it** runs the whole pipeline, with live progress streamed over SSE, then offers **Install to Assetto Corsa**, **Download .zip** and **3D preview**.
 6. **My maps** lists every build with its status. Each entry has buttons for 3D preview, open folder, zip, rebuild, install/reinstall and delete (delete can also uninstall).
@@ -137,7 +140,8 @@ frontend/src/
 ## Known limitations
 
 - **Mapbox endpoints:** satellite imagery comes from the Mapbox **Static Tiles API** (`/styles/v1/mapbox/satellite-v9/tiles/512/...`). Newer accounts get HTTP 429 from the legacy v4 Raster Tiles API (`/v4/mapbox.satellite`), so TrackForge no longer uses it. If Mapbox refuses tiles anyway, the map falls back (satellite → streets → OSM) and builds use a procedural grass texture, with a warning.
-- **Bridges and tunnels:** tunnels are skipped in area mode. Bridges follow the smoothed terrain rather than spanning valleys.
+- **Bridges and tunnels:** structure sections come from OSM tags. On the routed road they're matched to the OSM way running in the same direction. Tunnel portals are simply where the road meets the hillside (no portal facade). Under-bridge clearance is only enforced over roads, not over railways or rivers. Traffic signals assume right-hand traffic.
+- **Why not reconstruct buildings from elevation data?** The free global elevation data is 5–30 m per pixel, and mostly bare earth, while a house is about 10 m across. Elevation differences can't resolve individual buildings. That only works with 0.5–1 m LiDAR surface models, which exist for a few countries (e.g. the Netherlands AHN, England's DEFRA data, US 3DEP); they could be added per region later. Satellite photos can't texture walls either, since they're taken from above. TrackForge uses ML-detected footprints (Overture) plus satellite-textured roofs instead.
 - **Junctions:** heights are pinned and covered by flat pads (about 2 cm above the ribbons). Complex interchanges can look rough.
 - **Out-and-back routes:** if a via point sits on a dead-end side road, the route drives in and back out along the same road. The build then contains two overlapping ribbons there. Move the point onto the through road instead.
 - **No pit lane:** pit boxes share the start-grid positions on the road.
@@ -153,6 +157,7 @@ frontend/src/
 ## Data attribution
 
 - **Roads, buildings, land use:** © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, available under the **Open Database License (ODbL)**. Generated tracks contain derived data. Keep this attribution when sharing them.
+- **Extra building footprints:** © [Overture Maps Foundation](https://overturemaps.org/), ODbL (OSM-derived) / CDLA-Permissive-2.0 (Microsoft ML Buildings, Google Open Buildings) as listed in each feature's sources.
 - **Search:** [Photon](https://photon.komoot.io/) by komoot (OSM data), [Mapbox Geocoding](https://www.mapbox.com/), and [Nominatim](https://nominatim.org/) / OpenStreetMap. Nominatim is used only on explicit searches, never for autocomplete, and is limited to 1 request per second, per its usage policy.
 - **Basemap and satellite imagery:** © [Mapbox](https://www.mapbox.com/about/maps/), © Maxar (Static Tiles API), when a token is configured; otherwise standard OSM tiles.
 - **Elevation:** [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) (Terrarium encoding). Sources include SRTM, USGS 3DEP/NED, GMTED2010, ETOPO1 and others; see the dataset's [attribution](https://github.com/tilezen/joerd/blob/master/docs/attribution.md).

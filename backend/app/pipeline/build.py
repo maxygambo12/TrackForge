@@ -23,10 +23,13 @@ from ..geo.projection import LocalProjection, enu_to_ac
 from ..services import geocode
 from ..services.elevation import load_heightmap
 from ..services.imagery import load_satellite, token as imagery_token
-from ..services.osm_features import fetch_features
+from ..services.osm_features import Features, fetch_features
+from ..services.overture import fetch_buildings as fetch_overture_buildings
 from ..services.overpass import roads_in_bbox
 from ..services.tiles import tile_bounds
+from . import furniture as F
 from . import geometry as G
+from .furniture import build_furniture
 from . import package as PK
 from . import textures as TX
 from .meshutil import MeshBuilder, grid_chunks, submesh
@@ -53,6 +56,9 @@ class BuildOptions:
     satellite: bool = True
     walls: bool = False
     side_roads: bool = True  # road mode: also model every road inside the corridor
+    fill_buildings: bool = True  # add Overture (ML) footprints where OSM has no building
+    bridges: bool = True
+    street_furniture: bool = True  # traffic lights, signs, lamps, zebra crossings
 
 
 @dataclass
@@ -167,13 +173,22 @@ class Builder:
         ways = [] if self.offline else roads_in_bbox(
             bbox, max_tiles=400, tile_filter=lambda w, s, e, n: dom_ll_prep.intersects(box(w, s, e, n)))
         feats = None
-        if (opt.buildings or opt.trees) and not self.offline:
+        if (opt.buildings or opt.trees or opt.street_furniture) and not self.offline:
             self.p("osm", 0.6, "Downloading buildings and vegetation")
             try:
                 feats = fetch_features(bbox)
             except Exception as ex:  # objects are optional; don't fail the build
-                self.progress("osm", 0.9, f"Skipping buildings/trees: {ex}")
-                self.warnings.append(f"Buildings/trees skipped: {ex}")
+                self.progress("osm", 0.7, f"OSM buildings/trees unavailable: {ex}")
+                self.warnings.append(f"OSM buildings/trees skipped: {ex}")
+                feats = Features([], [], [], [])
+            if opt.buildings and opt.fill_buildings:
+                self.p("osm", 0.75, "Filling missing buildings (Overture: OSM + ML footprints)")
+                try:
+                    extra = merge_missing_buildings(feats.buildings, fetch_overture_buildings(bbox))
+                    feats.buildings.extend(extra)
+                    self.stats["buildings_added_overture"] = len(extra)
+                except Exception as ex:
+                    self.warnings.append(f"Extra building footprints unavailable: {ex}")
         self.p("osm", 1.0, f"{len(ways)} road ways")
 
         # 02 Elevation ------------------------------------------------------
@@ -184,11 +199,11 @@ class Builder:
         if req.mode == "road":
             if opt.side_roads:
                 self.p("elevation", 0.85, "Adding side roads inside the corridor")
-                net = road_mode_with_side_roads(req.path, ways, self.proj, hm, domain)
+                net = road_mode_with_side_roads(req.path, ways, self.proj, hm, domain, structures=opt.bridges)
             else:
-                net = road_mode(req.path, ways, self.proj, hm)
+                net = road_mode(req.path, ways, self.proj, hm, structures=opt.bridges)
         else:
-            net = area_mode(req.polygon, ways, self.proj, hm)
+            net = area_mode(req.polygon, ways, self.proj, hm, structures=opt.bridges)
             domain = unary_union([domain, G_road_band(net, 25.0)])
         self.net, self.domain = net, domain
         self.p("elevation", 1.0, f"Elevation zoom {hm.mosaic.zoom}")
@@ -258,6 +273,15 @@ class Builder:
             G.build_junctions(net, j_mb)
             pos, uv, nrm, idx = j_mb.arrays()
             self.add_mesh("1ROAD_junction", "road_asphalt_plain", pos, uv, idx, nrm, cast_shadows=False)
+        if opt.bridges and any(ln.struct is not None and ln.struct.any() for ln in net.lines):
+            self.p("roads", 0.45, "Building bridges and tunnels")
+            self.material("concrete", "concrete.dds", TX.concrete(), ksAmbient=0.45, ksDiffuse=0.5)
+            c_mb, s_mb, r_mb = MeshBuilder(), MeshBuilder(), MeshBuilder()
+            n_struct = sum(G.build_structures(ln, model, c_mb, s_mb, r_mb) for ln in net.lines)
+            for name, mb in (("bridge_deck", c_mb), ("1WALL_structure", s_mb), ("1WALL_parapet", r_mb)):
+                pos, uv, nrm, idx = mb.arrays()
+                self.add_mesh(name, "concrete", pos, uv, idx, nrm, cast_shadows=True)
+            self.stats["bridges_tunnels"] = int(n_struct)
         if opt.walls:
             self.p("roads", 0.6, "Adding walls")
             self.material("wall_guardrail", "guardrail.dds", TX.guardrail(), ksAmbient=0.4, ksDiffuse=0.5, ksSpecular=0.2, ksSpecularEXP=20)
@@ -355,7 +379,7 @@ class Builder:
 
     def _objects(self, feats, opt):
         net, model, domain = self.net, self.model, self.domain
-        if feats is None or not (opt.buildings or opt.trees):
+        if feats is None or not (opt.buildings or opt.trees or opt.street_furniture):
             self.p("objects", 1.0, "Skipped")
             return
         band = G_road_band(net, G.SHOULDER + 0.3)  # paved road + shoulder: no buildings on it
@@ -430,6 +454,29 @@ class Builder:
                 self.add_mesh("trees", "tree", pos, uv, idx, nrm, group="objects", cast_shadows=True, chunk=300.0)
                 n_t = len(P)
         self.stats["trees"] = n_t
+        if opt.street_furniture:
+            self.p("objects", 0.8, "Placing traffic lights, signs and lamps")
+            items = []
+            for lon, lat, kind, tags in feats.furniture:
+                x, y = self.proj.fwd(lon, lat)
+                if domain.contains(Point(float(x), float(y))):
+                    items.append((float(x), float(y), kind, tags))
+            fm, counts = build_furniture(net, model, items)
+            mats = {"poles": ("street_metal", "metal.dds", F.tex_metal(), False),
+                    "lamps": ("street_metal", "metal.dds", F.tex_metal(), False),
+                    "heads": ("signal_head", "signal_head.dds", F.tex_signal_head(), False),
+                    "signs": ("road_signs", "road_signs.dds", F.tex_signs(), True),
+                    "zebra": ("zebra_paint", "zebra.dds", F.tex_white(), False)}
+            for key, mb in fm.items():
+                if mb.empty():
+                    continue
+                mat, tex, img, alpha = mats[key]
+                self.material(mat, tex, img, alpha=alpha, ksAmbient=0.45, ksDiffuse=0.5)
+                pos, uv, nrm, idx = mb.arrays()
+                name = "1WALL_poles" if key == "poles" else f"street_{key}"
+                group = "main" if key == "zebra" else "objects"
+                self.add_mesh(name, mat, pos, uv, idx, nrm, group=group, cast_shadows=key != "zebra")
+            self.stats.update(counts)
         self.p("objects", 0.9, f"{n_b} buildings, {n_t} trees")
 
     def _roofs(self, rflat: MeshBuilder, rpitch: MeshBuilder):
@@ -651,6 +698,24 @@ class FlatHeightmap:
 
     def sample(self, lon, lat):
         return np.zeros(np.shape(lon))
+
+
+def merge_missing_buildings(osm: list, extra: list) -> list:
+    """Overture footprints that don't overlap an OSM building (OSM wins: it has richer tags)."""
+    if not extra:
+        return []
+    if not osm:
+        return list(extra)
+    from shapely import STRtree
+    tree = STRtree([b.polygon for b in osm])
+    out = []
+    for b in extra:
+        p = b.polygon
+        hits = tree.query(p, predicate="intersects")
+        if any(p.intersection(osm[i].polygon).area > 0.3 * min(p.area, osm[i].polygon.area) for i in hits):
+            continue
+        out.append(b)
+    return out
 
 
 def _signed_area(xy):

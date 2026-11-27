@@ -38,6 +38,8 @@ class RoadLine:
     name: str = ""
     lift: float = 0.0
     ends: tuple = (None, None)  # junction keys at start/end (None = free end)
+    struct: np.ndarray | None = None  # per point: 0 road, 1 bridge, 2 tunnel
+    lit: bool = False  # OSM lit=yes (street lamps along it)
     s: np.ndarray = field(init=False)
 
     def __post_init__(self):
@@ -46,6 +48,9 @@ class RoadLine:
     @property
     def length(self) -> float:
         return float(self.s[-1])
+
+    def st(self) -> np.ndarray:
+        return self.struct if self.struct is not None else np.zeros(len(self.xy), np.int8)
 
     def p3(self) -> np.ndarray:
         return np.column_stack([self.xy, self.h + self.lift])
@@ -95,6 +100,34 @@ def _sample_h(hm: Heightmap, proj: LocalProjection, xy: np.ndarray) -> np.ndarra
     return hm.sample(lon, lat)
 
 
+def _nearest_way_struct(ways_xy: list[tuple[np.ndarray, int]], pts: np.ndarray, tang: np.ndarray,
+                        max_d: float = 8.0) -> np.ndarray:
+    """Bridge/tunnel code of the nearest OSM way running in the SAME direction as the path.
+
+    The direction test stops a road that passes under a bridge from inheriting "bridge".
+    """
+    out = np.zeros(len(pts), np.int8)
+    best = np.full(len(pts), np.inf)
+    for xy, code in ways_xy:
+        a, b = xy[:-1], xy[1:]
+        ab = b - a
+        seg_len = np.maximum(np.linalg.norm(ab, axis=1), 1e-9)
+        den = seg_len ** 2
+        u = ab / seg_len[:, None]
+        for i0 in range(0, len(pts), 2048):
+            p = pts[i0:i0 + 2048, None, :]
+            t = np.clip(((p - a) * ab).sum(-1) / den, 0, 1)
+            d = np.linalg.norm(p - (a + ab * t[..., None]), axis=-1)
+            align = np.abs((tang[i0:i0 + 2048, None, :] * u[None]).sum(-1))
+            d = np.where(align > 0.8, d, np.inf)
+            j = d.argmin(1)
+            dm = d[np.arange(len(j)), j]
+            sel = (dm < best[i0:i0 + 2048]) & (dm < max_d)
+            best[i0:i0 + 2048][sel] = dm[sel]
+            out[i0:i0 + 2048][sel] = code
+    return out
+
+
 def _nearest_way_hw(ways_xy: list[tuple[np.ndarray, float]], pts: np.ndarray, max_d: float = 20.0) -> np.ndarray:
     """Half width of the nearest OSM way for each point (NaN if none within max_d)."""
     out = np.full(len(pts), np.nan)
@@ -114,9 +147,115 @@ def _nearest_way_hw(ways_xy: list[tuple[np.ndarray, float]], pts: np.ndarray, ma
     return out
 
 
+# --------------------------------------------------------------------- bridges & tunnels
+
+BRIDGE_CLEARANCE = 5.5  # m above a road passing underneath
+RAMP_GRADE = 0.07
+
+
+def struct_code(tags: dict) -> int:
+    if tags.get("bridge") not in (None, "no"):
+        return 1
+    if tags.get("tunnel") not in (None, "no", "building_passage", "culvert"):
+        return 2
+    return 0
+
+
+def _runs(mask: np.ndarray):
+    out, start = [], None
+    for i, m in enumerate(mask):
+        if m and start is None:
+            start = i
+        elif not m and start is not None:
+            out.append((start, i - 1))
+            start = None
+    if start is not None:
+        out.append((start, len(mask) - 1))
+    return out
+
+
+def clean_struct(st: np.ndarray, min_run: int = 4) -> np.ndarray:
+    """Drop structure runs shorter than min_run samples and fill equally short gaps."""
+    st = st.copy()
+    for code in (1, 2):
+        for a, b in _runs(st != code):  # gaps between runs of the same code
+            if 0 < a and b < len(st) - 1 and b - a + 1 < min_run and st[a - 1] == code and st[b + 1] == code:
+                st[a:b + 1] = code
+        for a, b in _runs(st == code):
+            if b - a + 1 < min_run:
+                st[a:b + 1] = 0
+    return st
+
+
+def apply_structures(ln: RoadLine, ground_fn, crossings: list, ramp_approaches: bool):
+    """Bridges/tunnels: straight decks between their ends instead of following the ground.
+
+    Bridges that cross another road rise to BRIDGE_CLEARANCE above it (smooth hump); for a
+    single long line the approaches get grade-limited ramps (embankments) on either side.
+    """
+    st = ln.st()
+    if not st.any():
+        return
+    n = len(ln.h)
+    s = ln.s[:n]
+    h0 = ln.h.copy()
+    h = ln.h.copy()
+    for a, b in _runs(st > 0):
+        code = int(np.bincount(st[a:b + 1]).argmax())
+        ia, ib = max(a - 1, 0), min(b + 1, n - 1)
+        lin = np.interp(s[a:b + 1], [s[ia], s[ib]], [h[ia], h[ib]]) if ib > ia else h[a:b + 1]
+        if code == 1 and crossings and b > a:
+            run = LineString(ln.xy[a:b + 1])
+            L = max(s[b] - s[a], 1.0)
+            w = np.sin(np.pi * np.clip((s[a:b + 1] - s[a]) / L, 0, 1))
+            bump = np.zeros(b - a + 1)
+            for c in crossings:
+                if not run.intersects(c):
+                    continue
+                g = run.intersection(c)
+                pts = [g] if g.geom_type == "Point" else [q for q in getattr(g, "geoms", []) if q.geom_type == "Point"]
+                for q in pts:
+                    k = int(np.argmin(np.linalg.norm(ln.xy[a:b + 1] - np.array(q.coords[0]), axis=1)))
+                    if s[a + k] - s[a] < 8 or s[b] - s[a + k] < 8:
+                        continue  # touching at the abutments: that's our own approach road
+                    pc = c.project(q)
+                    cd = np.subtract(c.interpolate(pc + 1.0).coords[0], c.interpolate(max(pc - 1.0, 0)).coords[0])
+                    rd = ln.xy[min(a + k + 1, b)] - ln.xy[max(a + k - 1, a)]
+                    cosang = abs(np.dot(cd, rd)) / max(np.linalg.norm(cd) * np.linalg.norm(rd), 1e-9)
+                    if cosang > 0.87:
+                        continue  # running alongside, not underneath
+                    need = float(ground_fn(np.array([q.coords[0]]))[0]) + BRIDGE_CLEARANCE - lin[k]
+                    if need > 0:
+                        amp = min(need / max(w[k], 0.35), 0.12 * L)
+                        bump = np.maximum(bump, amp * w)
+            lin = lin + bump
+        h[a:b + 1] = lin
+    if ramp_approaches:
+        # spread any raise outward as ramps (raise-only, so natural descents are untouched)
+        delta = np.maximum(h - h0, 0)
+        ds = np.diff(s)
+        for i in range(1, n):
+            delta[i] = max(delta[i], delta[i - 1] - RAMP_GRADE * ds[i - 1])
+        for i in range(n - 2, -1, -1):
+            delta[i] = max(delta[i], delta[i + 1] - RAMP_GRADE * ds[i])
+        inside = st > 0
+        h = np.where(inside, h, h0 + delta)
+    ln.h = h
+
+
+def _crossing_lines(ways: list[Way], proj: LocalProjection) -> list:
+    """Ground-level roads (not bridges/tunnels) a bridge might pass over."""
+    out = []
+    for w in ways:
+        if len(w.coords) >= 2 and struct_code(w.tags) == 0:
+            out.append(LineString(proj.fwd_pts(w.coords)))
+    return out
+
+
 # --------------------------------------------------------------------- road mode
 
-def road_mode(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap) -> Network:
+def road_mode(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap,
+              structures: bool = True) -> Network:
     xy = proj.fwd_pts(path_lonlat)
     keep = np.concatenate([[True], np.linalg.norm(np.diff(xy, axis=0), axis=1) > 0.05])
     xy = xy[keep]
@@ -140,9 +279,18 @@ def road_mode(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap
     # widths change gently (no steps in the ribbon)
     hw = moving_average(_median(hw, 25), 31, closed)
 
-    line = RoadLine(xy, np.zeros(len(xy)), hw, closed=closed, kind="main")
+    lit_ways = [(proj.fwd_pts(w.coords), 1.0 if w.tags.get("lit") in ("yes", "24/7", "automatic") else 0.0)
+                for w in ways if len(w.coords) >= 2]
+    lit_frac = np.nanmean(_nearest_way_hw(lit_ways, xy[::10], max_d=15.0)) if lit_ways else 0.0
+    line = RoadLine(xy, np.zeros(len(xy)), hw, closed=closed, kind="main", lit=bool(lit_frac > 0.5))
     h_raw = _sample_h(hm, proj, xy)
     line.h = smooth_heights(h_raw, line.s, closed)
+    if structures:
+        sw = [(proj.fwd_pts(w.coords), struct_code(w.tags)) for w in ways
+              if len(w.coords) >= 2 and struct_code(w.tags)]
+        if sw:
+            line.struct = clean_struct(_nearest_way_struct(sw, xy, tangents(xy, closed)))
+            apply_structures(line, lambda q: _sample_h(hm, proj, q), _crossing_lines(ways, proj), True)
     return Network([line], line, [])
 
 
@@ -155,11 +303,12 @@ def _median(v, w):
 
 # --------------------------------------------------------------------- area mode
 
-def area_mode(polygon_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap) -> Network:
+def area_mode(polygon_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap,
+              structures: bool = True) -> Network:
     poly = Polygon(proj.fwd_pts(polygon_lonlat))
     if not poly.is_valid:
         poly = poly.buffer(0)
-    lines, junctions = _network_lines(poly, ways, proj, hm)
+    lines, junctions = _network_lines(poly, ways, proj, hm, structures=structures)
     if not lines:
         raise ValueError("No drivable roads inside the area.")
     main = _longest_chain(lines)
@@ -167,16 +316,16 @@ def area_mode(polygon_lonlat, ways: list[Way], proj: LocalProjection, hm: Height
 
 
 def road_mode_with_side_roads(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap,
-                              corridor) -> Network:
+                              corridor, structures: bool = True) -> Network:
     """The routed road plus every other drivable road inside the corridor.
 
     Side roads are clipped where they meet the main road's surface, and their ends there
     are pinned to the main road's height so the junction is seamless.
     """
-    net = road_mode(path_lonlat, ways, proj, hm)
+    net = road_mode(path_lonlat, ways, proj, hm, structures=structures)
     main = net.main
     band = main_band(main, extra=0.8)
-    side, junctions = _network_lines(corridor, ways, proj, hm, cut_out=band, main=main)
+    side, junctions = _network_lines(corridor, ways, proj, hm, cut_out=band, main=main, structures=structures)
     return Network([main] + side, main, junctions)
 
 
@@ -194,7 +343,7 @@ def main_band(ln: RoadLine, extra: float = 0.8):
 
 
 def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, cut_out=None,
-                   main: RoadLine | None = None):
+                   main: RoadLine | None = None, structures: bool = True):
     """OSM ways inside `poly` -> smoothed RoadLines split at junctions, heights pinned.
 
     cut_out: area removed from every road (the main road's surface in road mode); road ends
@@ -202,7 +351,9 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
     """
     region = poly.difference(cut_out) if cut_out is not None else poly
     pregion = prep(region)
-    ways = [w for w in ways if w.tags.get("tunnel") not in ("yes", "building_passage") and len(w.coords) >= 2]
+    crossings = _crossing_lines(ways, proj) if structures else []
+    skip_tunnel = ("building_passage",) if structures else ("yes", "building_passage")
+    ways = [w for w in ways if w.tags.get("tunnel") not in skip_tunnel and len(w.coords) >= 2]
     ways_xy = {w.id: proj.fwd_pts(w.coords) for w in ways}
     ways = [w for w in ways if pregion.intersects(LineString(ways_xy[w.id]))]
     if not ways:
@@ -253,8 +404,15 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
             rs = smooth_xy(rs, STEP, 5.0, False) if len(rs) > 4 else rs
             hw = np.full(len(rs), half_width_from_tags(tags))
             kind = tags.get("highway", "road")
-            ln = RoadLine(rs, np.zeros(len(rs)), hw, kind=kind, name=tags.get("name", ""), ends=tuple(keys))
+            ln = RoadLine(rs, np.zeros(len(rs)), hw, kind=kind, name=tags.get("name", ""), ends=tuple(keys),
+                          lit=tags.get("lit") in ("yes", "24/7", "automatic", "sunset-sunrise"))
             ln.h = smooth_heights(_sample_h(hm, proj, rs), ln.s, False)
+            code = struct_code(tags) if structures else 0
+            if code:
+                st = np.full(len(rs), code, np.int8)
+                st[0] = st[-1] = 0  # piece ends are the abutments / portals
+                ln.struct = st
+                apply_structures(ln, lambda q: _sample_h(hm, proj, q), crossings, False)
             lines.append(ln)
     if not lines:
         return [], []
@@ -358,10 +516,12 @@ def _longest_chain(lines: list[RoadLine]) -> RoadLine:
     return m if m.length >= best_line.length else best_line
 
 
-def road_samples(net: Network, step: float = 1.0):
-    """Dense samples (x, y, h, hw) along every line, for terrain blending."""
+PAD_LIFT = 0.02  # junction pads sit just above the ribbons they cover
+
+
+def _line_samples(net: Network, step: float = 1.0, skip_structures: bool = False) -> np.ndarray:
     out = []
-    for ln in net.lines:
+    for li, ln in enumerate(net.lines):
         n = max(2, int(ln.length / step) + 1)
         t = np.linspace(0, ln.length, n, endpoint=not ln.closed)
         if ln.closed:
@@ -372,10 +532,73 @@ def road_samples(net: Network, step: float = 1.0):
             xy, h, hw = ln.xy, ln.h, ln.hw
         out.append(np.column_stack([
             np.interp(t, ln.s, xy[:, 0]), np.interp(t, ln.s, xy[:, 1]),
-            np.interp(t, ln.s, h) + ln.lift, np.interp(t, ln.s, hw),
+            np.interp(t, ln.s, h) + ln.lift, np.interp(t, ln.s, hw), np.full(n, float(li)),
         ]))
+        st = np.concatenate([ln.st(), ln.st()[:1]]) if ln.closed else ln.st()
+        code = np.rint(np.interp(t, ln.s, st.astype(float))) if ln.struct is not None else np.zeros(n)
+        out[-1] = np.column_stack([out[-1], code])
+    return np.vstack(out) if out else np.zeros((0, 6))
+
+
+def junction_pads(net: Network, segs: int = 24):
+    """Junction pads that follow the roads meeting there (not flat discs).
+
+    Returns a list of (centre_xy, centre_h, rim_xy (segs,2), rim_h (segs,)). Each rim point
+    takes the surface height of the road ribbon nearest to it, so on a slope the pad tilts
+    with the roads instead of digging into them or floating above them.
+    """
+    if getattr(net, "_pads", None) is not None:
+        return net._pads
+    pads = []
+    samples = _line_samples(net, 0.5)
+    tree = cKDTree(samples[:, :2]) if len(samples) else None
     for xy, hgt, rad in net.junctions:
-        out.append(np.array([[xy[0], xy[1], hgt + 0.02, rad - 1.0]]))
+        ang = np.linspace(0, 2 * math.pi, segs, endpoint=False)
+        rim = np.column_stack([xy[0] + rad * np.cos(ang), xy[1] + rad * np.sin(ang)])
+        if tree is not None:
+            _, idx = tree.query(rim)
+            rim_h = samples[idx, 2]
+            # never let the rim drift far from the junction height (corners between roads)
+            rim_h = np.clip(rim_h, hgt - 0.12 * rad, hgt + 0.12 * rad)
+        else:
+            rim_h = np.full(segs, hgt)
+        centre_h = float(np.mean(rim_h) * 0.5 + hgt * 0.5)
+        pads.append((np.asarray(xy, float), centre_h + PAD_LIFT, rim, rim_h + PAD_LIFT))
+    net._pads = pads
+    return pads
+
+
+def pad_height(pad, pts: np.ndarray) -> np.ndarray:
+    """Pad surface height at points (fan interpolation: angle sector x radius)."""
+    c, ch, rim, rh = pad
+    d = pts - c
+    rad = np.linalg.norm(rim[0] - c)
+    segs = len(rim)
+    a = (np.arctan2(d[:, 1], d[:, 0]) % (2 * math.pi)) / (2 * math.pi) * segs
+    i0 = np.floor(a).astype(int) % segs
+    f = a - np.floor(a)
+    edge = rh[i0] * (1 - f) + rh[(i0 + 1) % segs] * f
+    t = np.clip(np.linalg.norm(d, axis=1) / max(rad, 1e-6), 0, 1)
+    return ch * (1 - t) + edge * t
+
+
+def road_samples(net: Network, step: float = 1.0):
+    """Dense samples (x, y, h, hw, road_id, struct) along every line and over every junction pad.
+
+    struct: 0 = road (terrain is flattened under it), 1 = bridge deck (terrain is only capped
+    below the deck), 2 = tunnel (terrain ignores it).
+    """
+    out = [_line_samples(net, step)]
+    for pi, pad in enumerate(junction_pads(net)):
+        c, _, rim, _ = pad
+        rad = np.linalg.norm(rim[0] - c)
+        g = np.arange(-rad, rad + 1e-6, 1.0)
+        gx, gy = np.meshgrid(g, g)
+        pts = np.column_stack([gx.ravel(), gy.ravel()])
+        pts = pts[np.linalg.norm(pts, axis=1) <= rad] + c
+        if len(pts):
+            out.append(np.column_stack([pts, pad_height(pad, pts) - PAD_LIFT, np.full(len(pts), 0.6),
+                                        np.full(len(pts), 1e6 + pi), np.zeros(len(pts))]))
     return np.vstack(out)
 
 

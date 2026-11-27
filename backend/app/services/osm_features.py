@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import polygonize, unary_union
@@ -38,6 +38,10 @@ class Features:
     tree_areas: list[tuple[Polygon, float]]  # (lon/lat polygon, density per m2)
     tree_points: list[Point]
     tree_rows: list[LineString]
+    furniture: list[tuple[float, float, str, dict]] = field(default_factory=list)  # lon, lat, kind, tags
+
+
+FURNITURE = {"traffic_signals", "stop", "give_way", "street_lamp", "crossing", "bus_stop"}
 
 
 def _num(v) -> float | None:
@@ -52,7 +56,7 @@ def _num(v) -> float | None:
 def _query(bbox) -> dict:
     w, s, e, n = (round(v, 4) for v in bbox)
     key = hashlib.sha1(f"{w},{s},{e},{n}".encode()).hexdigest()[:16]
-    path = CACHE / f"feat2_{key}.json"  # v2: includes building:part
+    path = CACHE / f"feat3_{key}.json"  # v3: building:part + street furniture
     if path.exists():
         return json.loads(path.read_text("utf-8"))
     b = f"({s},{w},{n},{e})"
@@ -64,6 +68,7 @@ def _query(bbox) -> dict:
         f'way["natural"~"^(wood|scrub|tree_row)$"]{b};relation["natural"="wood"]{b};'
         f'way["leisure"~"^(park|garden|nature_reserve)$"]{b};'
         f'node["natural"="tree"]{b};'
+        f'node["highway"~"^(traffic_signals|stop|give_way|street_lamp|crossing|bus_stop)$"]{b};'
         ");out body geom;"
     )
     data = _query_raw(q)
@@ -81,6 +86,7 @@ def fetch_features(bbox) -> Features:
     areas: list[tuple[Polygon, float]] = []
     points: list[Point] = []
     rows: list[LineString] = []
+    furniture: list = []
 
     def classify(tags) -> float | None:
         if tags.get("landuse") in TREE_LANDUSE or tags.get("natural") in ("wood",):
@@ -95,7 +101,10 @@ def fetch_features(bbox) -> Features:
         tags = el.get("tags", {})
         t = el.get("type")
         if t == "node":
-            points.append(Point(el["lon"], el["lat"]))
+            if tags.get("highway") in FURNITURE:
+                furniture.append((el["lon"], el["lat"], tags["highway"], tags))
+            elif tags.get("natural") == "tree":
+                points.append(Point(el["lon"], el["lat"]))
             continue
         polys: list[Polygon] = []
         if t == "way" and el.get("geometry"):
@@ -140,4 +149,4 @@ def fetch_features(bbox) -> Features:
             d = classify(tags)
             if d:
                 areas.extend((p, d) for p in polys)
-    return Features(buildings, areas, points, rows)
+    return Features(buildings, areas, points, rows, furniture)

@@ -93,6 +93,14 @@ def roof_tiles() -> Image.Image:
     return img
 
 
+def concrete() -> Image.Image:
+    img = _rgb((150, 148, 142), _noise(256, 256, 13, (1, 4, 24), (0.45, 0.35, 0.2)), 34)
+    d = ImageDraw.Draw(img)
+    for x in (0, 128):  # formwork joints
+        d.line([x, 0, x, 256], fill=(122, 120, 116), width=2)
+    return img
+
+
 def roof() -> Image.Image:
     return _rgb((92, 88, 86), _noise(256, 256, 5, (1, 4, 16), (0.5, 0.3, 0.2)), 40)
 
