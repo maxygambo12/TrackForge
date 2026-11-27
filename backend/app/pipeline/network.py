@@ -14,6 +14,7 @@ from shapely.prepared import prep
 from ..geo.projection import LocalProjection
 from ..services.elevation import Heightmap
 from ..services.overpass import Way
+from .heights import solve_heights
 from .meshutil import cumlen, grade_limit, moving_average, resample, smooth_xy, tangents
 
 STEP = 2.0  # centerline sample spacing (m)
@@ -39,6 +40,7 @@ class RoadLine:
     lift: float = 0.0
     ends: tuple = (None, None)  # junction keys at start/end (None = free end)
     struct: np.ndarray | None = None  # per point: 0 road, 1 bridge, 2 tunnel
+    h_dem: np.ndarray | None = None  # raw elevation per point (input to the height solver)
     lit: bool = False  # OSM lit=yes (street lamps along it)
     s: np.ndarray = field(init=False)
 
@@ -255,7 +257,7 @@ def _crossing_lines(ways: list[Way], proj: LocalProjection) -> list:
 # --------------------------------------------------------------------- road mode
 
 def road_mode(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap,
-              structures: bool = True) -> Network:
+              structures: bool = True, solve: bool = True) -> Network:
     xy = proj.fwd_pts(path_lonlat)
     keep = np.concatenate([[True], np.linalg.norm(np.diff(xy, axis=0), axis=1) > 0.05])
     xy = xy[keep]
@@ -283,14 +285,16 @@ def road_mode(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap
                 for w in ways if len(w.coords) >= 2]
     lit_frac = np.nanmean(_nearest_way_hw(lit_ways, xy[::10], max_d=15.0)) if lit_ways else 0.0
     line = RoadLine(xy, np.zeros(len(xy)), hw, closed=closed, kind="main", lit=bool(lit_frac > 0.5))
-    h_raw = _sample_h(hm, proj, xy)
-    line.h = smooth_heights(h_raw, line.s, closed)
+    line.h_dem = _sample_h(hm, proj, xy)
+    line.h = smooth_heights(line.h_dem, line.s, closed)  # provisional; the solver refines it
     if structures:
         sw = [(proj.fwd_pts(w.coords), struct_code(w.tags)) for w in ways
               if len(w.coords) >= 2 and struct_code(w.tags)]
         if sw:
             line.struct = clean_struct(_nearest_way_struct(sw, xy, tangents(xy, closed)))
-            apply_structures(line, lambda q: _sample_h(hm, proj, q), _crossing_lines(ways, proj), True)
+    if solve:
+        solve_heights([line], line, ground_fn=lambda q: _sample_h(hm, proj, q),
+                      osm_crossings=_crossing_lines(ways, proj) if structures else None)
     return Network([line], line, [])
 
 
@@ -308,11 +312,12 @@ def area_mode(polygon_lonlat, ways: list[Way], proj: LocalProjection, hm: Height
     poly = Polygon(proj.fwd_pts(polygon_lonlat))
     if not poly.is_valid:
         poly = poly.buffer(0)
-    lines, junctions = _network_lines(poly, ways, proj, hm, structures=structures)
+    lines, jspecs = _network_lines(poly, ways, proj, hm, structures=structures)
     if not lines:
         raise ValueError("No drivable roads inside the area.")
+    solve_heights(lines, None, ground_fn=lambda q: _sample_h(hm, proj, q))
     main = _longest_chain(lines)
-    return Network(lines, main, junctions)
+    return Network(lines, main, _junctions(lines, jspecs))
 
 
 def road_mode_with_side_roads(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap,
@@ -322,21 +327,40 @@ def road_mode_with_side_roads(path_lonlat, ways: list[Way], proj: LocalProjectio
     Side roads are clipped where they meet the main road's surface, and their ends there
     are pinned to the main road's height so the junction is seamless.
     """
-    net = road_mode(path_lonlat, ways, proj, hm, structures=structures)
+    net = road_mode(path_lonlat, ways, proj, hm, structures=structures, solve=False)
     main = net.main
-    band = main_band(main, extra=0.8)
-    side, junctions = _network_lines(corridor, ways, proj, hm, cut_out=band, main=main, structures=structures)
-    return Network([main] + side, main, junctions)
+    band = main_band(main, extra=0.8, skip_structures=True)
+    side, jspecs = _network_lines(corridor, ways, proj, hm, cut_out=band, main=main, structures=structures)
+    lines = [main] + side
+    solve_heights(lines, main, ground_fn=lambda q: _sample_h(hm, proj, q),
+                  osm_crossings=_crossing_lines(ways, proj) if structures and not side else None)
+    jspecs = [(pt, rad, [(li + 1, sd) for li, sd in mem]) for pt, rad, mem in jspecs]
+    return Network(lines, main, _junctions(lines, jspecs))
 
 
-def main_band(ln: RoadLine, extra: float = 0.8):
-    """Polygon covering the paved road (+extra m each side), following its varying width."""
+def _junctions(lines, jspecs):
+    """(point, height, radius) per junction, height taken from the solved (shared) end."""
+    out = []
+    for pt, rad, mem in jspecs:
+        li, side = mem[0]
+        out.append((pt, float(lines[li].h[0 if side == 0 else -1]), rad))
+    return out
+
+
+def main_band(ln: RoadLine, extra: float = 0.8, skip_structures: bool = False):
+    """Polygon covering the paved road (+extra m each side), following its varying width.
+
+    skip_structures: leave out bridge decks and tunnels (nothing can join the road there;
+    roads passing under a bridge or over a tunnel must not be cut and pinned to it).
+    """
     xy = np.vstack([ln.xy, ln.xy[:1]]) if ln.closed else ln.xy
     hw = np.concatenate([ln.hw, ln.hw[:1]]) if ln.closed else ln.hw
+    st = np.concatenate([ln.st(), ln.st()[:1]]) if ln.closed else ln.st()
     t = tangents(xy, False)
     nrm = np.column_stack([-t[:, 1], t[:, 0]]) * (hw + extra)[:, None]
     left, right = xy + nrm, xy - nrm
-    quads = [Polygon([left[i], left[i + 1], right[i + 1], right[i]]) for i in range(len(xy) - 1)]
+    quads = [Polygon([left[i], left[i + 1], right[i + 1], right[i]]) for i in range(len(xy) - 1)
+             if not (skip_structures and st[i] > 0 and st[i + 1] > 0)]
     quads = [q if q.is_valid else q.buffer(0) for q in quads]
     disc_ends = [] if ln.closed else [Point(xy[0]).buffer(hw[0] + extra), Point(xy[-1]).buffer(hw[-1] + extra)]
     return unary_union(quads + disc_ends).buffer(0.05)
@@ -355,7 +379,9 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
     skip_tunnel = ("building_passage",) if structures else ("yes", "building_passage")
     ways = [w for w in ways if w.tags.get("tunnel") not in skip_tunnel and len(w.coords) >= 2]
     ways_xy = {w.id: proj.fwd_pts(w.coords) for w in ways}
-    ways = [w for w in ways if pregion.intersects(LineString(ways_xy[w.id]))]
+    ppoly = prep(poly)
+    ways = [w for w in ways if (ppoly if structures and struct_code(w.tags) else pregion)
+            .intersects(LineString(ways_xy[w.id]))]
     if not ways:
         return [], []
 
@@ -378,10 +404,13 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
     free = 0
     for xy, tags, ka, kb in pieces:
         ls = LineString(xy)
-        if region.contains(ls):
+        # A bridge/tunnel crosses the main road at another level, it never joins it: clip it
+        # to the corridor only, not to the main road's surface.
+        reg = poly if structures and struct_code(tags) else region
+        if reg.contains(ls):
             parts = [(xy, ka, kb)]
         else:
-            g = ls.intersection(region)
+            g = ls.intersection(reg)
             geoms = [g] if isinstance(g, LineString) else list(getattr(g, "geoms", []))
             parts = []
             for gg in geoms:
@@ -397,8 +426,8 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
             keys = []
             for k, pt in ((sa, c[0]), (sb, c[-1])):
                 free += 1
-                if k is None or on_main(pt):
-                    k = f"main{free}" if on_main(pt) else f"free{free}"
+                if k is None or (on_main(pt) and reg is region):
+                    k = f"main{free}" if on_main(pt) and reg is region else f"free{free}"
                 keys.append(k)
             rs = resample(c, STEP)
             rs = smooth_xy(rs, STEP, 5.0, False) if len(rs) > 4 else rs
@@ -406,13 +435,13 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
             kind = tags.get("highway", "road")
             ln = RoadLine(rs, np.zeros(len(rs)), hw, kind=kind, name=tags.get("name", ""), ends=tuple(keys),
                           lit=tags.get("lit") in ("yes", "24/7", "automatic", "sunset-sunrise"))
-            ln.h = smooth_heights(_sample_h(hm, proj, rs), ln.s, False)
+            ln.h_dem = _sample_h(hm, proj, rs)
+            ln.h = smooth_heights(ln.h_dem, ln.s, False)  # provisional; the solver refines it
             code = struct_code(tags) if structures else 0
             if code:
                 st = np.full(len(rs), code, np.int8)
                 st[0] = st[-1] = 0  # piece ends are the abutments / portals
                 ln.struct = st
-                apply_structures(ln, lambda q: _sample_h(hm, proj, q), crossings, False)
             lines.append(ln)
     if not lines:
         return [], []
@@ -422,39 +451,21 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
     for rank, i in enumerate(order):
         lines[i].lift = 0.004 * (rank % 5)
 
-    def ramp(ln: RoadLine, side: int, target: float):
-        delta = target - ln.h[0 if side == 0 else -1]
-        r = max(min(40.0, ln.length * 0.5), 1e-3)
-        d = ln.s[: len(ln.h)] if side == 0 else (ln.s[len(ln.h) - 1] - ln.s[: len(ln.h)])
-        ln.h = ln.h + delta * np.clip(1 - d / r, 0, 1)
-
-    # Ends that touch the main road take its surface height there (seamless junction).
-    if main is not None:
-        mtree = cKDTree(main.xy)
-        for ln in lines:
-            for side, key in ((0, ln.ends[0]), (1, ln.ends[1])):
-                if str(key).startswith("main"):
-                    _, j = mtree.query(ln.xy[0 if side == 0 else -1])
-                    ramp(ln, side, float(main.h[j] + main.lift) - ln.lift)
-
-    # Pin heights at shared junction nodes and blend each line into the shared value.
+    # Junctions (shared OSM nodes): the solver makes their ends one variable.
     ends: dict = {}
     for li, ln in enumerate(lines):
         for side, key in ((0, ln.ends[0]), (1, ln.ends[1])):
             if not str(key).startswith(("free", "main")):
                 ends.setdefault(key, []).append((li, side))
-    junctions = []
+    jspecs = []
     for key, members in ends.items():
         if len(members) < 2:
             continue
-        target = float(np.mean([lines[li].h[0 if side == 0 else -1] for li, side in members]))
-        for li, side in members:
-            ramp(lines[li], side, target)
         li, side = members[0]
         pt = lines[li].xy[0 if side == 0 else -1]
         rad = max(lines[l].hw[0 if s == 0 else -1] for l, s in members) + 1.0
-        junctions.append((pt.copy(), target, rad))
-    return lines, junctions
+        jspecs.append((pt.copy(), rad, members))
+    return lines, jspecs
 
 
 def _longest_chain(lines: list[RoadLine]) -> RoadLine:
