@@ -91,8 +91,8 @@ Deep links: `http://localhost:5173/#maps` opens My maps, and `#preview=<track_id
 | Elevation | AWS Terrain Tiles (Terrarium PNG, zoom 15→12 depending on size), stitched and bilinearly sampled, cached on disk |
 | Centerlines | Projected to a local transverse-Mercator frame centred on the selection. Resampled every 2 m and smoothed. Widths and lane counts come from OSM `width`/`lanes`/`oneway` tags (3.5 m per lane, 5–24 m total); the route takes them from the OSM way it drives on (same direction), and lane markings match (a divider per lane, no centre line on one-way carriageways). In road mode the other carriageway of a divided road is always included. Elevation is smoothed with a moving average and grade-limited to 16%. Area mode pins heights at junctions. |
 | Terrain | Delaunay mesh: about 2.5 m spacing in the road band and 6–20 m far away, plus crisp edge lines. Clipped to the corridor or area. Terrain sits 0.4 m below the road, meets the shoulder edge, then blends back to natural ground over 20 m (cuts and embankments, no bumps or gaps). UVs map to the satellite mosaic, split into ≤ 8192 px textures when larger. |
-| Roads | Ribbon sweep with fold fixing on tight curves, 1.5 m shoulders, junction pads that rise out of the road (no lip), shoulder edges tucked under the roads they overlap, one surface mesh per lane marking |
-| Objects | Buildings: OSM footprints extruded to `height`, `building:levels` × 3.2 m, or 8 m by default. Trees: crossed alpha-tested cards scattered over forests, parks and `natural=tree` nodes. |
+| Roads | Ribbon sweep with fold fixing on tight curves, 1.5 m shoulders, junction pads that rise out of the road (no lip), shoulder edges tucked under the roads they overlap, one surface mesh per lane marking; a slip road running alongside a bigger road is trimmed at its lane edge so it merges into it |
+| Objects | Buildings: OSM footprints extruded to `height`, `building:levels` × 3.2 m, or 8 m by default. Trees: crossed alpha-tested crowns on solid trunks (with collision), from `natural=tree` nodes, tree rows, woods (a tree per ~35 m², 10–20 m tall) and parks/gardens (6–12 m); beyond 30 000 trees the ones nearest the route are kept. Buildings and trees are placed inside the corridor (`width_m` either side of the route). |
 | KN5 | Pure-Python writer. Meshes are split to ≤ 65,000 vertices, textures are embedded as DDS (DXT1 or BGRA, full mip chains), shader `ksPerPixel` / `ksPerPixelAT` |
 | Packaging | `<id>.kn5` (+ `<id>_objects.kn5` and `models.ini` when there are objects), `data/surfaces.ini`, `data/cameras.ini`, `data/map.ini`, `map.png`, `ui/ui_track.json`, `ui/preview.png`, `ui/outline.png`, `ai/fast_lane.ai`, `extension/ext_config.ini` |
 
@@ -101,7 +101,7 @@ Deep links: `http://localhost:5173/#maps` opens My maps, and `#preview=<track_id
 TrackForge follows these conventions, verified against Kunos tracks with the bundled KN5 reader:
 - **Axes:** X = east, Y = up, Z = **south** (a pure rotation from east-north-up, so winding is preserved). Official clockwise circuits produce a clockwise AI line in (X, −Z).
 - **Winding:** each triangle's edge cross product points along its vertex normal.
-- **Physics surfaces:** `1ROAD_*` (lanes, shoulders, junctions), `1GRASS_*` (terrain), `1WALL_*` (guardrails, building walls). Visual-only meshes such as roofs and trees have no prefix. `surfaces.ini` defines ROAD, GRASS, KERB and WALL.
+- **Physics surfaces:** `1ROAD_*` (lanes, shoulders, junctions), `1GRASS_*` (terrain), `1WALL_*` (guardrails, barriers, building walls, tree trunks). Visual-only meshes such as roofs and trees have no prefix. `surfaces.ini` defines ROAD, GRASS, KERB and WALL.
 - **Dummies:** `AC_START_n`, `AC_PIT_n` and `AC_HOTLAP_START_0`, placed 1 m above the surface, with local +Z along the road direction. Point-to-point roads get `AC_AB_START_L/R` and `AC_AB_FINISH_L/R`; loops get `AC_TIME_0_L/R`.
 
 ### Mesh export choice: custom Python KN5 writer
