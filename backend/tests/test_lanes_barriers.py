@@ -121,3 +121,30 @@ def test_underground_dead_end_is_not_a_portal():
     _bury_dead_end_tunnels([deep, portal])
     assert deep.struct[-1] == 2 and deep.struct[0] == 2  # both ends underground (no other road there)
     assert portal.struct[-1] == 0 and portal.struct[0] == 0  # at ground level: real portals
+
+
+def test_main_roads_own_street_does_not_overlap_its_deck():
+    """An ordinary OSM way continuing along the route onto its bridge (OSM's bridge starts later
+    than the route's) is the same surface: cut at the deck. A road crossing under is kept."""
+    from shapely.geometry import box
+    from app.geo.projection import LocalProjection
+    from app.pipeline.build import FlatHeightmap
+    from app.pipeline.network import _network_lines
+    from app.services.overpass import Way
+
+    proj = LocalProjection.for_points([(7.0, 45.0), (7.006, 45.001)])
+    main = _line(0, 400)
+    main.struct = ((main.xy[:, 0] > 100) & (main.xy[:, 0] < 200)).astype(np.int8)
+    along = proj.inv_pts(np.array([[150.0, 0.3], [380.0, 0.3]]))  # the route's street, onto the deck
+    under = proj.inv_pts(np.array([[150.0, -80.0], [150.0, 80.0]]))  # crossing under the bridge
+    ways = [Way(1, [1, 2], [tuple(p) for p in along], {"highway": "primary"}),
+            Way(2, [3, 4], [tuple(p) for p in under], {"highway": "residential"})]
+    band = main_band(main, extra=0.8, skip_structures=True)
+    deck = main_band(main, extra=0.8, only_structures=True)
+    lines, _ = _network_lines(box(-500, -500, 500, 500), ways, proj, FlatHeightmap(), cut_out=band, main=main,
+                              cut_struct=deck)
+    kinds = {ln.kind: ln for ln in lines}
+    if "primary" in kinds:  # whatever is left of the route's street is off the deck
+        on_deck = (kinds["primary"].xy[:, 0] > 101) & (kinds["primary"].xy[:, 0] < 199)
+        assert not on_deck.any()
+    assert np.ptp(kinds["residential"].xy[:, 1]) > 150  # passes under, uncut

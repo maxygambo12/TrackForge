@@ -16,6 +16,8 @@ from .textures import ROAD_TEX_LENGTH_M
 
 BLEND = 20.0  # m over which terrain eases back to natural ground
 UNDER = 0.40  # terrain sits this far below the road surface
+PAD_CELL = 0.75  # junction pad points cover their 1 m grid cell
+PAD_UNDER = 0.08  # terrain sits this far under a junction pad
 
 
 # ------------------------------------------------------------------ terrain height
@@ -28,7 +30,7 @@ class TerrainModel:
         if samples.shape[1] > 5:
             kind = samples[:, 5]
             caps = samples[kind == 1]  # bridge decks: terrain only has to stay below them
-            samples = samples[kind == 0]  # tunnels don't touch the terrain at all
+            samples = samples[(kind == 0) | (kind == 3)]  # tunnels don't touch the terrain at all
         else:
             caps = np.zeros((0, samples.shape[1]))
         if len(samples) == 0:  # e.g. a road that is all bridge: keep a far-away dummy
@@ -64,16 +66,24 @@ class TerrainModel:
             s = self.samples[np.where(valid, i, 0)]
             hr, hw = s[..., 2], s[..., 3]
             rid = s[..., 4] if s.shape[-1] > 4 else np.zeros_like(hr)
-            edge = hw + SHOULDER
+            pad = (s[..., 5] == 3) if s.shape[-1] > 5 else np.zeros(hr.shape, bool)
+            # junction pad points (1 m grid): no shoulders; terrain just under the pad, blending
+            # out from its edge (a trough round the pad would leave its edge standing proud)
+            edge = np.where(pad, PAD_CELL, hw + SHOULDER)
             t = np.clip((d - (hw - 0.5)) / (SHOULDER + 0.5), 0, 1)
-            under = hr - UNDER + (UNDER - 0.06) * t
-            covered = valid & (d <= edge + 0.3)  # tolerance: samples are 1 m apart
+            under = np.where(pad, hr - PAD_UNDER, hr - UNDER + (UNDER - 0.06) * t)
+            covered = valid & (d <= np.where(pad, PAD_CELL, edge + 0.3))  # samples are 1 m apart
+            gap = np.maximum(d - edge, 0.0)
+            if s.shape[-1] > 7:  # past a road's square end: not under it; blend out from the end
+                beyond = ((xy[sl, None, :] - s[..., :2]) * s[..., 6:8]).sum(-1)
+                past = valid & (beyond > 0.05)
+                covered &= ~past
+                gap = np.where(past, beyond, gap)
             any_cov = covered.any(1)
             h_under = np.where(covered, under, np.inf).min(1)
             # per road, keep only its nearest sample (rows are sorted by distance)
             same = rid[:, :, None] == rid[:, None, :]
             first = ~np.any(np.tril(same, -1), axis=2) & valid
-            gap = np.maximum(d - edge, 0.0)
             near = first & (gap < BLEND)
             f = np.clip(gap / BLEND, 0, 1)
             f = f * f * (3 - 2 * f)

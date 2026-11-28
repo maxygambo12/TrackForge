@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
+import shapely
 from scipy.spatial import cKDTree
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
@@ -529,6 +530,34 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
     region = poly.difference(cut_out) if cut_out is not None else poly
     pregion = prep(region)
     region_s = poly.difference(cut_struct) if cut_struct is not None else poly
+    _lazy: dict = {}
+
+    def cut_all():
+        if "cut" not in _lazy:
+            parts = [g for g in (cut_out, cut_struct) if g is not None]
+            _lazy["cut"] = unary_union(parts) if parts else None
+        return _lazy["cut"]
+
+    def region_all():
+        if "reg" not in _lazy:
+            _lazy["reg"] = poly.difference(cut_all()) if cut_all() is not None else poly
+        return _lazy["reg"]
+
+    if cut_struct is not None and main is not None:
+        _mtree, _mt = cKDTree(main.xy), tangents(main.xy, main.closed)
+
+    def runs_along_deck(xy) -> bool:
+        """Does this ordinary way run along the main road over its deck / tunnel (rather than
+        cross under / over it)?"""
+        if cut_struct is None or main is None:
+            return False
+        q = resample(xy, 2.0)
+        inside = shapely.contains_xy(cut_struct, q[:, 0], q[:, 1])
+        if inside.sum() < 3:
+            return False
+        _, j = _mtree.query(q[inside])
+        along = np.abs((tangents(q, False)[inside] * _mt[j]).sum(1)) > 0.9
+        return bool(along.mean() > 0.8)
     crossings = _crossing_lines(ways, proj) if structures else []
     skip_tunnel = ("building_passage",) if structures else ("yes", "building_passage")
     ways = [w for w in ways if w.tags.get("tunnel") not in skip_tunnel and len(w.coords) >= 2]
@@ -566,6 +595,10 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
         is_struct = bool(structures and struct_code(tags))
         reg = region_s if is_struct else region
         on_main = on_border(cut_struct if is_struct else cut_out)
+        if not is_struct and runs_along_deck(xy):
+            # the main road's own street continuing onto its deck (OSM's bridge starts a little
+            # later than the route's): the same surface, cut it like the deck itself
+            reg, on_main = region_all(), on_border(cut_all())
         if reg.contains(ls):
             parts = [(xy, ka, kb)]
         else:
@@ -735,8 +768,14 @@ def _line_samples(net: Network, step: float = 1.0, skip_structures: bool = False
         ]))
         st = np.concatenate([ln.st(), ln.st()[:1]]) if ln.closed else ln.st()
         code = np.rint(np.interp(t, ln.s, st.astype(float))) if ln.struct is not None else np.zeros(n)
-        out[-1] = np.column_stack([out[-1], code])
-    return np.vstack(out) if out else np.zeros((0, 6))
+        # outward direction at an open line's two end samples (the ribbon stops square there)
+        out_dir = np.zeros((n, 2))
+        if not ln.closed and len(xy) >= 2:
+            for row, a, b in ((0, xy[0], xy[1]), (n - 1, xy[-1], xy[-2])):
+                v = a - b
+                out_dir[row] = v / max(np.linalg.norm(v), 1e-9)
+        out[-1] = np.column_stack([out[-1], code, out_dir])
+    return np.vstack(out) if out else np.zeros((0, 8))
 
 
 def junction_pads(net: Network, segs: int = 64, top_fn=None):
@@ -987,10 +1026,12 @@ def pad_height(pad, pts: np.ndarray) -> np.ndarray:
 
 
 def road_samples(net: Network, step: float = 1.0):
-    """Dense samples (x, y, h, hw, road_id, struct) along every line and over every junction pad.
+    """Dense samples (x, y, h, hw, road_id, struct, end_dx, end_dy) along every line and over
+    every junction pad. end_dx/dy: outward direction at a line's end sample (else 0).
 
     struct: 0 = road (terrain is flattened under it), 1 = bridge deck (terrain is only capped
-    below the deck), 2 = tunnel (terrain ignores it).
+    below the deck), 2 = tunnel (terrain ignores it), 3 = junction pad point (terrain sits just
+    under the pad and blends out from its edge: a pad has no shoulders).
     """
     out = [_line_samples(net, step)]
     for pi, pad in enumerate(junction_pads(net)):
@@ -1002,7 +1043,8 @@ def road_samples(net: Network, step: float = 1.0):
         pts = pts[np.linalg.norm(pts, axis=1) <= rad] + c
         if len(pts):
             out.append(np.column_stack([pts, pad_height(pad, pts), np.full(len(pts), 0.6),
-                                        np.full(len(pts), 1e6 + pi), np.zeros(len(pts))]))
+                                        np.full(len(pts), 1e6 + pi), np.full(len(pts), 3.0),
+                                        np.zeros((len(pts), 2))]))
     return np.vstack(out)
 
 
