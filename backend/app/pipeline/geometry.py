@@ -205,9 +205,10 @@ def build_roads(net: Network, road: MeshBuilder, shoulder: MeshBuilder, pads_top
     pads_top(pts) -> pad surface height (-inf off pads): when given, ribbon ends that meet a
     junction or the main road are also tucked under the pad / other road there.
     """
-    from .network import road_surface
+    from .network import road_ranks, road_surface
 
     surf = road_surface(net) if len(net.lines) > 1 else None
+    ranks = road_ranks(net)
     if surf is not None:  # finer sections where roads meet, so tucked edges follow closely
         ends = np.array([p for ln in net.lines if not ln.closed for p in (ln.xy[0], ln.xy[-1])])
         etree = cKDTree(ends) if len(ends) else None
@@ -233,8 +234,38 @@ def build_roads(net: Network, road: MeshBuilder, shoulder: MeshBuilder, pads_top
             def end_tuck(pts, z, li=li):
                 other = np.fmax(surf.top(pts, z, exclude=li), pads_top(pts, z))
                 return np.where(np.isfinite(other) & (z > other - gap), other - gap, z)
+        merge = None
+        if surf is not None:
+            def merge(xy, T, le, re, h, li=li):
+                return _merge_trim(surf, ranks, li, xy, T, le, re, h)
         joined = tuple(k is not None and not str(k).startswith("free") for k in ln.ends)
-        build_road(ln, road, shoulder, tuck=tuck, end_tuck=end_tuck, joined=joined)
+        build_road(ln, road, shoulder, tuck=tuck, end_tuck=end_tuck, joined=joined, merge=merge)
+
+
+def _merge_trim(surf, ranks, li, xy, T, le, re, h, n_probe: int = 11):
+    """Where this road runs alongside a more important one (slip road merging into a
+    motorway), how far each side of the ribbon may reach before it would lie on the other
+    road's lanes: (t_left, t_right) as fractions of the half width, and the other road's
+    surface height where it is trimmed (NaN elsewhere) so the two meet without a step."""
+    n = len(xy)
+    t_side, z_side = [np.ones(n), np.ones(n)], [np.full(n, np.nan), np.full(n, np.nan)]
+    fr = np.linspace(0.0, 1.0, n_probe)
+    for side, edge in enumerate((le, re)):
+        cand = np.nonzero(surf.near_others(li, edge, extra=0.5))[0]
+        if not len(cand):
+            continue
+        P = xy[cand, None, :] + (edge[cand] - xy[cand])[:, None, :] * fr[None, :, None]
+        tang = np.repeat(T[cand], n_probe, axis=0)
+        zc = surf.merge_cover(P.reshape(-1, 2), np.repeat(h[cand], n_probe), tang, li, ranks).reshape(len(cand), n_probe)
+        cov = np.isfinite(zc)
+        hit = cov.any(1)
+        if not hit.any():
+            continue
+        first = np.argmax(cov, axis=1)
+        rows = cand[hit]
+        t_side[side][rows] = fr[first[hit]]
+        z_side[side][rows] = zc[np.nonzero(hit)[0], first[hit]]
+    return t_side[0], t_side[1], z_side[0], z_side[1]
 
 
 JOIN_ZONE = 20.0  # m around road ends (junctions, joins) built with finer sections
@@ -276,23 +307,35 @@ def densify_near(ln: RoadLine, etree, zone: float = JOIN_ZONE, step: float = JOI
 
 
 def build_road(ln: RoadLine, road, shoulder: MeshBuilder, tuck=None, end_tuck=None,
-               joined=(False, False)):
+               joined=(False, False), merge=None):
     """road: one MeshBuilder, or a dict lane key -> MeshBuilder (see RoadLine.lane_keys) to
     split the surface where the number of lanes changes (each key has its own markings).
     tuck(pts, z) -> z: optional lowering of the shoulders' free outer edges.
-    end_tuck(pts, z) -> z: optional lowering of the end cross-sections flagged in `joined`."""
+    end_tuck(pts, z) -> z: optional lowering of the end cross-sections flagged in `joined`.
+    merge(xy, T, le, re, h) -> (t_left, t_right, z_left, z_right): trims a side of the ribbon
+    where it runs onto a more important road's lanes (see _merge_trim)."""
     xy, h, hw, T, s, le, re, lo, ro = road_edges(ln)
     n = len(xy)
+    tl = tr = np.ones(n)
+    zl = zr = np.full(n, np.nan)
+    if merge is not None:
+        tl, tr, zl, zr = merge(xy, T, le, re, h)
+        le = xy + (le - xy) * tl[:, None]
+        re = xy + (re - xy) * tr[:, None]
+        lo = np.where((tl < 1)[:, None], le, lo)  # no shoulder on a trimmed side
+        ro = np.where((tr < 1)[:, None], re, ro)
     ends = [r for r, j in ((0, joined[0]), (n - 1, joined[1])) if j] if end_tuck is not None else []
     v = s / ROAD_TEX_LENGTH_M
     # lanes: columns [left, right]
     pos = np.empty((n, 2, 3))
     pos[:, 0, :2], pos[:, 1, :2] = le, re
     pos[:, :, 2] = h[:, None]
+    pos[:, 0, 2] = np.where(np.isfinite(zl), zl, pos[:, 0, 2])  # trimmed edge: on the other road
+    pos[:, 1, 2] = np.where(np.isfinite(zr), zr, pos[:, 1, 2])
     for r in ends:
         pos[r, :, 2] = end_tuck(pos[r, :, :2], pos[r, :, 2])
     uv = np.empty((n, 2, 2))
-    uv[:, 0, 0], uv[:, 1, 0] = 0.0, 1.0
+    uv[:, 0, 0], uv[:, 1, 0] = 0.5 - 0.5 * tl, 0.5 + 0.5 * tr  # trimmed: its edge line is cut off
     uv[:, :, 1] = v[:, None]
     up = np.tile([0.0, 0.0, 1.0], (n * 2, 1))
     if isinstance(road, MeshBuilder):
@@ -320,6 +363,8 @@ def build_road(ln: RoadLine, road, shoulder: MeshBuilder, tuck=None, end_tuck=No
             inner = 1 if za < 0 else 0
             p[r, inner, 2] = pos[r, 0 if za < 0 else 1, 2]
             p[r, 1 - inner, 2] = min(p[r, 1 - inner, 2], end_tuck(p[r, 1 - inner, :2][None], p[r, 1 - inner, 2:3])[0])
+        trimmed = (tl < 1) if za < 0 else (tr < 1)  # collapsed shoulder: flat on the lane edge
+        p[trimmed, :, 2] = pos[trimmed, 0 if za < 0 else 1, 2][:, None]
         q = np.empty((n, 2, 2))
         q[:, 0, 0], q[:, 1, 0] = 0.0, 1.0
         q[:, :, 1] = (s / 6.0)[:, None]
@@ -954,46 +999,86 @@ def build_building(spec: BuildingSpec, model: TerrainModel, walls: dict, roofs_f
 
 # ------------------------------------------------------------------ trees
 
-def scatter_trees(areas_enu, points_enu, rows_enu, exclude, domain, cap: int, seed: int = 11):
-    """Return (N, 2) tree positions."""
+# tree settings: (height range m, crown width / height)
+TREE_WOOD, TREE_PARK, TREE_STREET, TREE_ROW = 0, 1, 2, 3
+TREE_SIZE = {TREE_WOOD: ((10.0, 20.0), (0.35, 0.5)), TREE_PARK: ((6.0, 12.0), (0.5, 0.65)),
+             TREE_STREET: ((6.0, 12.0), (0.45, 0.6)), TREE_ROW: ((8.0, 14.0), (0.4, 0.55))}
+
+
+def scatter_trees(areas_enu, points_enu, rows_enu, exclude, domain, cap: int, seed: int = 11, near=None):
+    """Tree positions (N, 2) and their setting (N,): TREE_WOOD / PARK / STREET / ROW.
+
+    areas_enu: [(polygon, trees per m2)] (dense = woods); points: individually mapped trees;
+    rows: tree rows (a tree every 7 m). Over the cap, the trees nearest `near` (the route,
+    a shapely geometry) are kept, so the scenery you drive past stays dense.
+    """
     rng = np.random.default_rng(seed)
-    out = []
+    out, kinds = [], []
     for poly, dens in areas_enu:
         poly = poly.intersection(domain)
         if poly.is_empty:
             continue
-        n = int(min(poly.area * dens, cap))
+        n = int(min(poly.area * dens, 4 * cap))
         if n <= 0:
             continue
         x0, y0, x1, y1 = poly.bounds
         cand = np.column_stack([rng.uniform(x0, x1, n * 2), rng.uniform(y0, y1, n * 2)])
         cand = cand[shapely.contains_xy(poly, cand[:, 0], cand[:, 1])][:n]
         out.append(cand)
+        kinds.append(np.full(len(cand), TREE_WOOD if dens >= 1 / 100 else TREE_PARK))
     if points_enu is not None and len(points_enu):
-        out.append(points_enu)
+        out.append(np.asarray(points_enu, float))
+        kinds.append(np.full(len(points_enu), TREE_STREET))
     for ln in rows_enu:
         L = ln.length
         if L > 0:
-            out.append(np.asarray([ln.interpolate(t).coords[0] for t in np.arange(0, L, 7.0)]))
+            r = np.asarray([ln.interpolate(t).coords[0] for t in np.arange(0, L, 7.0)])
+            out.append(r)
+            kinds.append(np.full(len(r), TREE_ROW))
     if not out:
-        return np.zeros((0, 2))
-    P = np.vstack(out)
-    P = P[shapely.contains_xy(domain, P[:, 0], P[:, 1])]
+        return np.zeros((0, 2)), np.zeros(0, int)
+    P, K = np.vstack(out), np.concatenate(kinds)
+    keep = shapely.contains_xy(domain, P[:, 0], P[:, 1])
     if exclude is not None and not exclude.is_empty and len(P):
-        P = P[~shapely.contains_xy(exclude, P[:, 0], P[:, 1])]
-    P = _thin(P, 2.5)
+        keep &= ~shapely.contains_xy(exclude, P[:, 0], P[:, 1])
+    P, K = P[keep], K[keep]
+    order = np.argsort(-K, kind="stable")  # mapped trees / rows survive thinning first
+    P, K = P[order], K[order]
+    idx = _thin_idx(P, 2.5)
+    P, K = P[idx], K[idx]
     if len(P) > cap:
-        P = P[rng.choice(len(P), cap, replace=False)]
-    return P
+        if near is not None:
+            d = shapely.distance(near, shapely.points(P))
+            sel = np.argsort(d)[:cap]
+        else:
+            sel = rng.choice(len(P), cap, replace=False)
+        P, K = P[sel], K[sel]
+    return P, K
 
 
-def build_trees(P: np.ndarray, model: TerrainModel, mb: MeshBuilder, seed: int = 12):
+def _thin_idx(P, cell):
+    """Indices keeping at most one point per cell x cell square (first one wins)."""
+    if not len(P):
+        return np.zeros(0, int)
+    key = np.floor(P / cell).astype(np.int64)
+    _, first = np.unique(key[:, 0] * 10_000_019 + key[:, 1], return_index=True)
+    return np.sort(first)
+
+
+def build_trees(P: np.ndarray, model: TerrainModel, mb: MeshBuilder, kinds=None, trunks: MeshBuilder | None = None,
+                seed: int = 12):
+    """Crossed alpha cards for the crowns (mb) and solid trunks (trunks: 6-sided, with
+    collision: you hit a tree, you don't drive through it). Size follows the setting."""
     if len(P) == 0:
         return
     rng = np.random.default_rng(seed)
+    kinds = np.full(len(P), TREE_PARK) if kinds is None else np.asarray(kinds)
     z = model.height(P) - 0.2
-    H = rng.uniform(7, 14, len(P))
-    W = H * rng.uniform(0.45, 0.6, len(P))
+    H, W = np.zeros(len(P)), np.zeros(len(P))
+    for k, ((h0, h1), (w0, w1)) in TREE_SIZE.items():
+        m = kinds == k
+        H[m] = rng.uniform(h0, h1, m.sum())
+        W[m] = H[m] * rng.uniform(w0, w1, m.sum())
     rot = rng.uniform(0, math.pi, len(P))
     quads_pos, quads_uv = [], []
     for k, ang in enumerate((0.0, math.pi / 2)):
@@ -1013,5 +1098,32 @@ def build_trees(P: np.ndarray, model: TerrainModel, mb: MeshBuilder, seed: int =
     tris = np.vstack([np.column_stack([base, base + 1, base + 2]), np.column_stack([base, base + 2, base + 3])])
     # winding: both sides exist; make each face point to its own side
     nrm = np.tile([0, 0, 1.0], (len(pos), 1))  # soft "up" normals light cards evenly
+    mb.add(pos, uv, tris, nrm)
+    if trunks is not None:
+        _tree_trunks(P, z, H, W, trunks)
+
+
+def _tree_trunks(P, z, H, W, mb: MeshBuilder, sides: int = 6):
+    """A solid trunk per tree, matching the sprite's (radius ~3.5 % of the crown width x 2,
+    up to where the crown starts at 55 % of the height)."""
+    n = len(P)
+    r = np.clip(0.07 * W, 0.12, 0.5)
+    top = z + 0.2 + 0.55 * H
+    ang = np.linspace(0, 2 * math.pi, sides, endpoint=False)
+    ring = np.stack([np.cos(ang), np.sin(ang)], 1)  # (sides, 2)
+    bottom_v = P[:, None, :] + r[:, None, None] * ring[None]  # (n, sides, 2)
+    pos = np.concatenate([np.concatenate([bottom_v, (z - 0.3)[:, None, None].repeat(sides, 1)], 2),
+                          np.concatenate([bottom_v * 0 + P[:, None, :] + 0.75 * r[:, None, None] * ring[None],
+                                          top[:, None, None].repeat(sides, 1)], 2)], 1)  # (n, 2*sides, 3)
+    i = np.arange(sides)
+    j = (i + 1) % sides
+    quad = np.stack([np.stack([i, j, j + sides], 1), np.stack([i, j + sides, i + sides], 1)], 1).reshape(-1, 3)
+    tris = (quad[None] + (np.arange(n) * 2 * sides)[:, None, None]).reshape(-1, 3)
+    pos = pos.reshape(-1, 3)
+    out = np.repeat(np.concatenate([ring, ring], 0)[None], n, 0).reshape(-1, 2)
+    nrm = np.column_stack([out, np.zeros(len(out))])
+    tris = orient_tris(pos, tris, nrm[tris[:, 0]])
+    uv = np.column_stack([np.tile(np.concatenate([i / sides, i / sides]), n),
+                          np.tile(np.concatenate([np.zeros(sides), np.ones(sides) * 3.0]), n)])
     mb.add(pos, uv, tris, nrm)
 

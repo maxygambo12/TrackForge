@@ -103,7 +103,7 @@ def fetch_features(bbox) -> Features:
 
     def classify(tags) -> float | None:
         if tags.get("landuse") in TREE_LANDUSE or tags.get("natural") in ("wood",):
-            return 1 / 60.0
+            return 1 / 35.0  # a tree every ~6 m: a wood, not a scattering
         if tags.get("natural") == "scrub":
             return 1 / 150.0
         if tags.get("leisure") in TREE_LEISURE:

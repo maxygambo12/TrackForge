@@ -146,3 +146,13 @@ def tree_sprite(seed: int = 7) -> Image.Image:
     # transparent texels get foliage colour so mipmaps don't bleed dark halos
     col[col[..., 3] == 0, :3] = (66, 104, 48)
     return Image.fromarray(col, "RGBA")
+
+
+def bark() -> Image.Image:
+    """Tree trunk: dark brown with vertical streaks (tiles around the trunk, 3x up it)."""
+    w, h = 128, 256
+    n = _noise(h, w, 9, (1, 4, 16), (0.3, 0.4, 0.3))
+    streak = 0.5 + 0.5 * np.sin(np.linspace(0, 18 * np.pi, w))[None, :] * 0.35
+    shade = np.clip(0.75 + 0.5 * (n - 0.5) + 0.25 * (streak - 0.5), 0.35, 1.2)
+    col = np.stack([86 * shade, 64 * shade, 44 * shade], -1).clip(0, 255).astype(np.uint8)
+    return Image.fromarray(col, "RGB")

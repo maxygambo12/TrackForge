@@ -30,6 +30,19 @@ DEFAULT_LANES = {
 PRIORITY = {"motorway": 6, "trunk": 5, "primary": 4, "secondary": 3, "tertiary": 2}
 
 
+def road_ranks(net) -> np.ndarray:
+    """Importance of each line (the main road first, then by class; a _link below its road,
+    ties broken by index): where two roads merge, the less important one gives way."""
+    r = []
+    for li, ln in enumerate(net.lines):
+        if ln is net.main:
+            r.append(1e9)
+            continue
+        kind = ln.kind
+        r.append(PRIORITY.get(kind.replace("_link", ""), 0) * 100 - (50 if kind.endswith("_link") else 0) - li * 1e-6)
+    return np.array(r)
+
+
 @dataclass
 class RoadLine:
     xy: np.ndarray  # (N, 2) ENU
@@ -966,6 +979,35 @@ class RoadSurface:
         out[np.isfinite(zz)] = zz[np.isfinite(zz)]
         return out
 
+
+    def merge_cover(self, pts: np.ndarray, ref_h: np.ndarray, tang: np.ndarray, own: int, ranks: np.ndarray,
+                    min_align: float = 0.85, tol: float = 1.0, k: int = 64) -> np.ndarray:
+        """Height of the lanes of a more important road (ranks) running the same way (merge /
+        diverge: slip road beside a motorway) at each point; NaN where there is none."""
+        pts = np.asarray(pts, float).reshape(-1, 2)
+        out = np.full(len(pts), np.nan)
+        if self.tree is None or not len(pts):
+            return out
+        S = self.samples
+        k = min(k, len(S))
+        dist, idx = self.tree.query(pts, k=k, distance_upper_bound=self.reach)
+        dist, idx = dist.reshape(len(pts), k), idx.reshape(len(pts), k)
+        valid = np.isfinite(dist)
+        q = S[np.where(valid, idx, 0)]
+        off = pts[:, None, :] - q[..., :2]
+        along = off[..., 0] * q[..., self.TX] + off[..., 1] * q[..., self.TY]
+        lat = np.abs(off[..., 1] * q[..., self.TX] - off[..., 0] * q[..., self.TY])
+        station = q[..., self.ST] + along
+        lid = q[..., self.LID].astype(int)
+        align = np.abs(tang[:, None, 0] * q[..., self.TX] + tang[:, None, 1] * q[..., self.TY])
+        ok = (valid & (lid != own) & (ranks[lid] > ranks[own]) & (align > min_align)
+              & (np.abs(along) <= 0.5 * self.step + 0.3 * lat + 1e-6) & (lat <= q[..., self.HW])
+              & ((station > 1e-3) | ~np.isfinite(q[..., self.LEN])) & (station < q[..., self.LEN] - 1e-3)
+              & (np.abs(q[..., self.Z] - np.broadcast_to(np.asarray(ref_h, float), (len(pts),))[:, None]) < tol))
+        z = q[..., self.Z] + q[..., self.GRADE] * along
+        zz = np.where(ok, z, -np.inf).max(axis=1)
+        out[np.isfinite(zz)] = zz[np.isfinite(zz)]
+        return out
 
     def tuck(self, pts: np.ndarray, z: np.ndarray, own, gap: float = 0.005) -> np.ndarray:
         """Lower free-edge points (z at pts, belonging to line `own`) to just under any other

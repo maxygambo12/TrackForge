@@ -408,11 +408,24 @@ class Builder:
                     poly = rest
                 cand.append((centre_line.distance(poly.centroid), poly, b))
             # OSM rule: when a building has building:part pieces, draw the parts, not the outline
+            # ... but parts are often mapped for only some of a building: keep the uncovered rest
             parts = [c for c in cand if c[2].is_part]
             if parts:
                 from shapely import STRtree
                 tree = STRtree([c[1].representative_point() for c in parts])
-                cand = [c for c in cand if c[2].is_part or len(tree.query(c[1], predicate="contains")) == 0]
+                kept = []
+                for c in cand:
+                    inside = [] if c[2].is_part else tree.query(c[1], predicate="contains")
+                    if not len(inside):
+                        kept.append(c)
+                        continue
+                    covered = unary_union([parts[j][1] for j in inside]).intersection(c[1]).area
+                    if covered < 0.8 * c[1].area:
+                        rest = c[1].difference(unary_union([parts[j][1] for j in inside]))
+                        rest = max(getattr(rest, "geoms", [rest]), key=lambda g: g.area, default=None)
+                        if isinstance(rest, Polygon) and rest.area > 6:
+                            kept.append((c[0], rest, c[2]))
+                cand = kept
             cand.sort(key=lambda c: c[0])
             cand = cand[:6000]
             b_polys_enu = [c[1] for c in cand]
@@ -445,13 +458,17 @@ class Builder:
             excl = G_road_band(net, G.SHOULDER + 4.0)
             if b_polys_enu:
                 excl = unary_union([excl] + [p.buffer(1.5) for p in b_polys_enu])
-            P = G.scatter_trees(areas, pts, rows, excl, domain, cap=15000)
+            P, K = G.scatter_trees(areas, pts, rows, excl, domain, cap=30000, near=LineString(net.main.xy))
             if len(P):
                 self.material("tree", "tree.dds", TX.tree_sprite(), alpha=True, ksAmbient=0.5, ksDiffuse=0.4)
-                tmb = MeshBuilder()
-                G.build_trees(P, model, tmb)
+                self.material("tree_bark", "bark.dds", TX.bark(), ksAmbient=0.45, ksDiffuse=0.5)
+                tmb, trunk_mb = MeshBuilder(), MeshBuilder()
+                G.build_trees(P, model, tmb, kinds=K, trunks=trunk_mb)
                 pos, uv, nrm, idx = tmb.arrays()
                 self.add_mesh("trees", "tree", pos, uv, idx, nrm, group="objects", cast_shadows=True, chunk=300.0)
+                pos, uv, nrm, idx = trunk_mb.arrays()  # solid trunks: you hit a tree (WALL surface)
+                self.add_mesh("1WALL_tree_trunks", "tree_bark", pos, uv, idx, nrm, group="objects",
+                              cast_shadows=True, chunk=300.0)
                 n_t = len(P)
         self.stats["trees"] = n_t
         if opt.street_furniture:

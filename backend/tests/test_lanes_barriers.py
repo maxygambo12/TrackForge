@@ -148,3 +148,43 @@ def test_main_roads_own_street_does_not_overlap_its_deck():
         on_deck = (kinds["primary"].xy[:, 0] > 101) & (kinds["primary"].xy[:, 0] < 199)
         assert not on_deck.any()
     assert np.ptp(kinds["residential"].xy[:, 1]) > 150  # passes under, uncut
+
+
+def test_slip_road_merges_instead_of_lying_on_the_main_road():
+    main = _line(-50, 250, kind="main")
+    xy = resample(np.array([[0.0, -11.0], [200.0, -4.0]]), 2.0)  # converging at ~2 degrees
+    ramp = RoadLine(xy, np.full(len(xy), 0.0), np.full(len(xy), 2.5), kind="motorway_link", lift=0.003)
+    net = Network([main, ramp], main, [])
+    roads, sh = {}, MeshBuilder()
+    G.build_roads(net, roads, sh)
+    pos = G.merged(*roads.values()).arrays()[0]
+    ramp_v = pos[pos[:, 1] < -0.5]  # the main road's own vertices sit at y = +-3.5 exactly
+    ramp_v = ramp_v[np.abs(ramp_v[:, 1] + 3.5) > 1e-6]
+    assert ramp_v[:, 1].max() < -3.5 + 0.4  # never reaches more than ~a probe step into the main lanes
+    inside = ramp_v[ramp_v[:, 1] > -3.5]  # trimmed edges reaching onto the main road's lanes
+    assert len(inside) and np.abs(inside[:, 2]).max() < 1e-6  # ... sit exactly at its height: no step
+
+
+def test_trees_have_solid_trunks_and_realistic_sizes():
+    from shapely.geometry import LineString, box
+    road = _line(-100, 100)
+    net = Network([road], road, [])
+    model = G.TerrainModel(lambda xy: np.zeros(len(xy)), road_samples(net))
+    wood = (box(-80, 20, 80, 120), 1 / 35.0)
+    P, K = G.scatter_trees([wood], np.array([[0.0, -15.0]]), [], None, box(-200, -200, 200, 200), cap=200,
+                           near=LineString(road.xy))
+    assert len(P) == 200 and (K == G.TREE_STREET).sum() == 1  # the mapped tree always survives
+    assert P[:, 1].max() < 120 and np.percentile(P[K == G.TREE_WOOD][:, 1], 90) < 70  # nearest the road kept
+    crowns, trunks = MeshBuilder(), MeshBuilder()
+    G.build_trees(P, model, crowns, kinds=K, trunks=trunks)
+    tp, _, tn, ti = trunks.arrays()
+    assert len(ti) == len(P) * 12  # 6 sides x 2 triangles per trunk
+    c = tp[ti].mean(1)
+    tree_xy = P[np.arange(len(ti)) // 12]
+    face_n = np.cross(tp[ti[:, 1]] - tp[ti[:, 0]], tp[ti[:, 2]] - tp[ti[:, 0]])
+    outward = ((c[:, :2] - tree_xy) * face_n[:, :2]).sum(1)
+    assert (outward > 0).all()  # every side faces out: a solid you collide with
+    cp = crowns.arrays()[0]
+    heights = cp[:, 2].reshape(-1, 4).max(1).reshape(4, -1)[0]
+    wood_h = heights[K == G.TREE_WOOD]
+    assert wood_h.min() > 9.5 and wood_h.max() < 20.5  # woods: 10-20 m trees
