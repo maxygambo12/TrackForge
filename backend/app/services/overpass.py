@@ -16,6 +16,7 @@ from .http import session
 
 TILE_DEG = 0.02  # ~2.2 km N-S
 CACHE = CACHE_DIR / "overpass"
+ROADS_FRESH_DAYS = 7.0  # re-download road tiles after this (OSM edits show up)
 CACHE.mkdir(parents=True, exist_ok=True)
 
 DRIVABLE = (
@@ -97,10 +98,15 @@ def _tile(ix: int, iy: int) -> list[dict]:
     key = f"{ix}_{iy}"
     path = CACHE / f"roads_{key}.json"
     with _tile_lock(key):
-        if path.exists():
+        if path.exists() and time.time() - path.stat().st_mtime < ROADS_FRESH_DAYS * 86400:
             return json.loads(path.read_text("utf-8"))
         w, s = ix * TILE_DEG, iy * TILE_DEG
-        data = _query((w, s, w + TILE_DEG, s + TILE_DEG))
+        try:
+            data = _query((w, s, w + TILE_DEG, s + TILE_DEG))
+        except Exception:
+            if path.exists():  # unreachable: the older copy beats failing the build
+                return json.loads(path.read_text("utf-8"))
+            raise
         ways = [
             {
                 "id": el["id"],

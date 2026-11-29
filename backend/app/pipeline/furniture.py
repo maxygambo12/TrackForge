@@ -1,5 +1,9 @@
-"""Street furniture from OSM nodes: traffic signals, stop/give-way signs, street lamps,
-zebra crossings and bus stops, plus automatic lamps along roads tagged lit=yes.
+"""Street furniture from OSM nodes: traffic signals, stop/give-way signs, speed limit signs,
+street lamps, zebra crossings and bus stops, plus automatic lamps along roads tagged lit=yes.
+
+Speed limit signs come from OSM traffic_sign nodes that carry a speed, and from the roads'
+maxspeed: wherever the limit changes along a road, where you turn into a road whose limit
+differs from the one you leave, and as a repeater every REPEAT_M along the route.
 
 Everything is placed relative to the nearest modelled road: poles stand just beyond the
 shoulder, signal heads and signs face the traffic they control (right-hand traffic),
@@ -19,6 +23,9 @@ from .network import Network
 
 MAX_AUTO_LAMPS = 1500
 LAMP_SPACING = 35.0
+REPEAT_M = 1500.0  # speed limit repeater spacing along the route
+SIGN_IN_M = 15.0  # a sign stands this far into the road it applies to
+SLOT = 256  # sign atlas: one 256 px square per sign face
 
 
 # ------------------------------------------------------------------ textures
@@ -39,9 +46,20 @@ def tex_signal_head() -> Image.Image:
     return img
 
 
-def tex_signs() -> Image.Image:
-    """RGBA atlas: stop | give way | bus stop (each 256x256)."""
-    img = Image.new("RGBA", (768, 256), (0, 0, 0, 0))
+def _font(size):
+    for name in ("arialbd.ttf", "DejaVuSans-Bold.ttf", "Arial Bold.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def tex_signs(speeds=(), us_style: bool = False) -> Image.Image:
+    """RGBA atlas, one SLOT square each: stop | give way | bus stop | one per speed in `speeds`.
+    US style: give way reads YIELD, speed limits are white rectangles (SPEED LIMIT nn);
+    elsewhere speed limits are round with a red ring."""
+    img = Image.new("RGBA", (SLOT * (3 + len(speeds)), SLOT), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     c, r = (128, 128), 120
     octo = [(c[0] + r * math.cos(math.radians(22.5 + 45 * k)), c[1] + r * math.sin(math.radians(22.5 + 45 * k)))
@@ -56,9 +74,107 @@ def tex_signs() -> Image.Image:
     d.polygon(tri, fill=(200, 20, 30, 255))
     inner = [(256 + 128, 190), (256 + 60, 60), (256 + 196, 60)]
     d.polygon(inner, fill=(255, 255, 255, 255))
+    if us_style:
+        d.text((256 + 128, 84), "YIELD", fill=(200, 20, 30, 255), font=_font(26), anchor="mm")
     d.rounded_rectangle([512 + 28, 28, 512 + 228, 228], radius=24, fill=(20, 90, 170, 255))
     d.text((512 + 128, 128), "BUS", fill=(255, 255, 255, 255), font=font, anchor="mm")
+    for k, v in enumerate(speeds):
+        x0 = SLOT * (3 + k)
+        label = str(int(v)) if float(v).is_integer() else str(v)
+        if us_style:
+            d.rounded_rectangle([x0 + 40, 8, x0 + 216, 248], radius=14, fill=(250, 250, 250, 255),
+                                outline=(10, 10, 10, 255), width=8)
+            d.text((x0 + 128, 52), "SPEED", fill=(10, 10, 10, 255), font=_font(34), anchor="mm")
+            d.text((x0 + 128, 92), "LIMIT", fill=(10, 10, 10, 255), font=_font(34), anchor="mm")
+            d.text((x0 + 128, 178), label, fill=(10, 10, 10, 255), font=_font(96), anchor="mm")
+        else:
+            d.ellipse([x0 + 8, 8, x0 + 248, 248], fill=(200, 20, 30, 255))
+            d.ellipse([x0 + 36, 36, x0 + 220, 220], fill=(250, 250, 250, 255))
+            d.text((x0 + 128, 130), label, fill=(10, 10, 10, 255),
+                   font=_font(96 if len(label) < 3 else 76), anchor="mm")
     return img
+
+
+SPEED_SIGN_CODES = ("274", "b14", "r2-1", "maxspeed", "c43", "670", "c101", "speed")
+
+
+def speed_from_sign(tags: dict):
+    """(number, unit) of a speed limit traffic_sign node, or None if it isn't one."""
+    import re
+
+    from .network import parse_maxspeed
+
+    v = parse_maxspeed(tags.get("maxspeed"))
+    if v:
+        return v
+    code = str(tags.get("traffic_sign", ""))
+    m = re.search(r"\[(\d+)\]", code)
+    if m and any(k in code.lower() for k in SPEED_SIGN_CODES):
+        return float(m.group(1)), ("mph" if code.upper().startswith(("US:", "GB:")) else "km/h")
+    return None
+
+
+def speed_sign_spots(net: Network):
+    """[(xy, facing, value)] speed limit signs implied by the roads' maxspeed: changes along a
+    road, turning into a road with a different limit, and repeaters along the route."""
+    spots = []
+
+    def add(ln, i, forward, value):
+        if not np.isfinite(value):
+            return
+        t = tangents(ln.xy, ln.closed)[i]
+        travel = t if forward else -t
+        right = np.array([travel[1], -travel[0]])
+        p = ln.xy[i] + right * (ln.hw[i] + SHOULDER + 0.6)
+        spots.append((p, -travel, float(value)))
+
+    def at_dist(ln, i, d):
+        """sample index d metres along the line from sample i (d < 0: backwards)."""
+        return int(np.clip(np.searchsorted(ln.s[: len(ln.xy)], ln.s[i] + d), 0, len(ln.xy) - 1))
+
+    ends: dict = {}
+    for li, ln in enumerate(net.lines):
+        for side, key in enumerate(ln.ends):
+            if key is not None and not str(key).startswith("free"):
+                ends.setdefault(key, []).append((li, side))
+    main = net.main
+    mtree = cKDTree(main.xy) if main is not None else None
+    for li, ln in enumerate(net.lines):
+        sp = ln.speed
+        if sp is None or not np.isfinite(sp).any():
+            continue
+        oneway = bool(ln.oneway[0]) if ln.oneway is not None else False
+        # changes along the line (the route follows several OSM ways)
+        ch = np.nonzero(np.isfinite(sp[1:]) & np.isfinite(sp[:-1]) & (sp[1:] != sp[:-1]))[0] + 1
+        for i in ch:
+            add(ln, at_dist(ln, i, SIGN_IN_M), True, sp[i])
+            if not oneway:
+                add(ln, at_dist(ln, i - 1, -SIGN_IN_M), False, sp[i - 1])
+        # turning into this road from one with a different (or unknown) limit
+        for side, key in enumerate(ln.ends):
+            if key is None or str(key).startswith("free") or (oneway and side == 1):
+                continue
+            mine = sp[0 if side == 0 else -1]
+            if not np.isfinite(mine):
+                continue
+            if str(key).startswith("main") and mtree is not None and main.speed is not None:
+                others = [main.speed[int(mtree.query(ln.xy[0 if side == 0 else -1])[1])]]
+            else:
+                others = [net.lines[o].speed[0 if os_ == 0 else -1] for o, os_ in ends.get(key, [])
+                          if o != li and net.lines[o].speed is not None]
+            if not others or any(not np.isfinite(x) or x != mine for x in others):
+                i0 = 0 if side == 0 else len(ln.xy) - 1
+                add(ln, at_dist(ln, i0, SIGN_IN_M if side == 0 else -SIGN_IN_M), side == 0, mine)
+    # repeaters along the route
+    if main is not None and main.speed is not None:
+        s_ = main.s[: len(main.xy)]
+        for d in np.arange(REPEAT_M / 2, s_[-1], REPEAT_M):
+            i = int(np.searchsorted(s_, d))
+            if i < len(main.xy):
+                add(main, i, True, main.speed[i])
+                if not (main.oneway is not None and main.oneway[i]):
+                    add(main, i, False, main.speed[i])
+    return spots
 
 
 def tex_white() -> Image.Image:
@@ -122,12 +238,14 @@ class _RoadIndex:
 
 # ------------------------------------------------------------------ main
 
-def build_furniture(net: Network, model, items, lamps_auto: bool = True) -> tuple[dict, dict]:
-    """items: [(x, y, kind, tags)] in ENU. Returns ({material: MeshBuilder}, counts)."""
+def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_style: bool = False):
+    """items: [(x, y, kind, tags)] in ENU. Returns ({material: MeshBuilder}, counts, sign atlas
+    image): the atlas holds a face for every speed limit used."""
     meshes = {k: MeshBuilder() for k in ("poles", "heads", "signs", "zebra", "lamps")}
-    counts = {"traffic_signals": 0, "signs": 0, "street_lamps": 0, "crossings": 0, "bus_stops": 0}
+    counts = {"traffic_signals": 0, "signs": 0, "street_lamps": 0, "crossings": 0, "bus_stops": 0,
+              "speed_signs": 0}
     if not net.lines:
-        return meshes, counts
+        return meshes, counts, tex_signs((), us_style)
     roads = _RoadIndex(net)
 
     def ground(p):
@@ -137,6 +255,43 @@ def build_furniture(net: Network, model, items, lamps_auto: bool = True) -> tupl
         g = ground(p)
         _box(meshes["poles"], p, (1, 0), (0.14, 0.14), g - 0.3, g + height)
         return g
+
+    # speed limits: mapped signs first, then the ones the roads' limits imply (not where a
+    # mapped one already stands)
+    speed_spots = []
+    for x, y, kind, tags in items:
+        if kind != "traffic_sign":
+            continue
+        v = speed_from_sign(tags)
+        if not v:
+            continue
+        p = np.array([x, y])
+        d, rp, t, hw, rh = roads.at(p)
+        if d > hw + 15:
+            continue
+        if tags.get("direction") in ("forward", "backward"):
+            travel = t if tags["direction"] == "forward" else -t
+        else:  # the side of the road it stands on tells the direction (right-hand traffic)
+            travel = t if np.dot(p - rp, np.array([-t[1], t[0]])) < 0 else -t
+        right = np.array([travel[1], -travel[0]])
+        speed_spots.append((rp + right * (hw + SHOULDER + 0.6), -travel, v[0]))
+    mapped = cKDTree(np.array([sp[0] for sp in speed_spots])) if speed_spots else None
+    for p, face, v in speed_sign_spots(net):
+        if mapped is None or mapped.query(p)[0] > 60:
+            speed_spots.append((p, face, v))
+    kept = []  # one sign per spot and direction
+    for p, face, v in speed_spots:
+        if all(np.linalg.norm(p - q) > 25 or np.dot(face, f) < 0.5 for q, f, _ in kept):
+            kept.append((p, face, v))
+    values = sorted({v for _, _, v in kept})
+    slot = {v: 3 + k for k, v in enumerate(values)}
+    n_slots = 3 + len(values)
+    for p, face, v in kept:
+        g = pole(p, 2.9)
+        u0 = slot[v] / n_slots
+        w, h = (0.6, 0.75) if us_style else (0.7, 0.7)
+        _card(meshes["signs"], p + face * 0.09, face, w, h, g + 1.9, u0, u0 + 1 / n_slots)
+        counts["speed_signs"] += 1
 
     lamp_pts = []
     for x, y, kind, tags in items:
@@ -161,8 +316,8 @@ def build_furniture(net: Network, model, items, lamps_auto: bool = True) -> tupl
             side = 1 if fwd else -1
             q = rp + nrm * side * edge
             g = pole(q, 2.6 if kind != "bus_stop" else 2.8)
-            u0 = {"stop": 0.0, "give_way": 1 / 3, "bus_stop": 2 / 3}[kind]
-            _card(meshes["signs"], q + face * 0.09, face, 0.75, 0.75, g + 1.85, u0, u0 + 1 / 3)
+            u0 = {"stop": 0, "give_way": 1, "bus_stop": 2}[kind] / n_slots
+            _card(meshes["signs"], q + face * 0.09, face, 0.75, 0.75, g + 1.85, u0, u0 + 1 / n_slots)
             counts["bus_stops" if kind == "bus_stop" else "signs"] += 1
         elif kind == "street_lamp":
             lamp_pts.append(p if d > hw + 1 else rp + nrm * np.sign(np.dot(p - rp, nrm) or 1) * edge)
@@ -205,4 +360,4 @@ def build_furniture(net: Network, model, items, lamps_auto: bool = True) -> tupl
         _box(meshes["lamps"], arm_c, to_road, (1.6, 0.1), g + 7.8, g + 7.92)
         _box(meshes["lamps"], q + to_road * 1.5, to_road, (0.6, 0.25), g + 7.6, g + 7.8)
         counts["street_lamps"] += 1
-    return meshes, counts
+    return meshes, counts, tex_signs(values, us_style)

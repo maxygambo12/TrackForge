@@ -303,7 +303,7 @@ def densify_near(ln: RoadLine, etree, zone: float = JOIN_ZONE, step: float = JOI
 
     return dataclasses.replace(ln, xy=new_xy, h=np.interp(t, s, h), hw=np.interp(t, s, hw),
                                struct=carry(ln.struct, np.int8), lanes=carry(ln.lanes, int),
-                               oneway=carry(ln.oneway, bool), h_dem=None)
+                               oneway=carry(ln.oneway, bool), speed=carry(ln.speed, float), h_dem=None)
 
 
 def build_road(ln: RoadLine, road, shoulder: MeshBuilder, tuck=None, end_tuck=None,
@@ -805,8 +805,11 @@ class BuildingSpec:
 
 
 def plan_building(poly: Polygon, kind: str, height, levels, min_height=0.0, roof_shape=None,
-                  roof_height=None, roof_levels=None) -> BuildingSpec:
-    """Turn OSM tags into dimensions, using realistic defaults where tags are missing."""
+                  roof_height=None, roof_levels=None, sparse: bool = False) -> BuildingSpec:
+    """Turn OSM tags into dimensions, using realistic defaults where tags are missing.
+
+    sparse: few buildings around (suburbs, countryside): an untagged footprint up to ~450 m2
+    is a house there, not an apartment block."""
     kind = (kind or "yes").lower()
     area = poly.area
     if kind in HOUSE_KINDS:
@@ -819,8 +822,10 @@ def plan_building(poly: Polygon, kind: str, height, levels, min_height=0.0, roof
         style = "industrial"
     elif kind in CIVIC_KINDS:
         style = "civic"
-    else:  # building=yes: guess from size / levels
-        style = "house" if area < 160 and (levels or 0) <= 3 and (height or 0) < 12 else "apartments"
+    else:  # building=yes: guess from size / levels / surroundings
+        small = area < 160 and (levels or 0) <= 3 and (height or 0) < 12
+        detached = sparse and area < 450 and (levels or 0) <= 2 and (height or 0) < 10
+        style = "house" if small or detached else "apartments"
         if area > 2500 and (levels or 1) <= 2:
             style = "industrial"
 
@@ -867,6 +872,12 @@ def plan_building(poly: Polygon, kind: str, height, levels, min_height=0.0, roof
     total = float(np.clip(total, 2.5, 500))
     rh = min(rh, total * 0.6)
     wall = max(total - rh - (min_height or 0.0), 1.0)
+    if rh > 0 and wall < 2.6 and not (min_height or 0.0):
+        # a height (e.g. an ML estimate) is to the ridge: keep it, but walls are at least a
+        # storey tall under a flatter roof (1.7 m walls under a steep roof looked like sheds)
+        if kind not in ("garage", "garages", "shed", "carport"):
+            wall = 2.6
+            rh = max(total - wall, 0.0)
     return BuildingSpec(poly, style, wall, shape if rh > 0.3 else "flat", rh, float(min_height or 0.0))
 
 
@@ -1005,12 +1016,13 @@ TREE_SIZE = {TREE_WOOD: ((10.0, 20.0), (0.35, 0.5)), TREE_PARK: ((6.0, 12.0), (0
              TREE_STREET: ((6.0, 12.0), (0.45, 0.6)), TREE_ROW: ((8.0, 14.0), (0.4, 0.55))}
 
 
-def scatter_trees(areas_enu, points_enu, rows_enu, exclude, domain, cap: int, seed: int = 11, near=None):
+def scatter_trees(areas_enu, points_enu, rows_enu, exclude, domain, cap: int, seed: int = 11, near=None, extra=None):
     """Tree positions (N, 2) and their setting (N,): TREE_WOOD / PARK / STREET / ROW.
 
     areas_enu: [(polygon, trees per m2)] (dense = woods); points: individually mapped trees;
-    rows: tree rows (a tree every 7 m). Over the cap, the trees nearest `near` (the route,
-    a shapely geometry) are kept, so the scenery you drive past stays dense.
+    rows: tree rows (a tree every 7 m); extra: (points, kinds) from elsewhere (the satellite
+    photo). Over the cap, the trees nearest `near` (the route, a shapely geometry) are kept,
+    so the scenery you drive past stays dense.
     """
     rng = np.random.default_rng(seed)
     out, kinds = [], []
@@ -1035,6 +1047,9 @@ def scatter_trees(areas_enu, points_enu, rows_enu, exclude, domain, cap: int, se
             r = np.asarray([ln.interpolate(t).coords[0] for t in np.arange(0, L, 7.0)])
             out.append(r)
             kinds.append(np.full(len(r), TREE_ROW))
+    if extra is not None and extra[0] is not None and len(extra[0]):
+        out.append(np.asarray(extra[0], float))
+        kinds.append(np.asarray(extra[1], int))
     if not out:
         return np.zeros((0, 2)), np.zeros(0, int)
     P, K = np.vstack(out), np.concatenate(kinds)

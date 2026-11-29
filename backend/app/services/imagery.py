@@ -42,3 +42,12 @@ def load_satellite(bbox, progress=None, max_px: int = 16384, tile_filter=None) -
         bb, z, lambda z, x, y: url.format(z=z, x=x, y=y), CACHE, "jpg",
         tile_size=TILE, progress=progress, fill=(70, 90, 60), workers=4, tile_filter=tile_filter,
     )
+
+
+def tile_source():
+    """(url_for(z, x, y), cache_dir, ext, tile_size) for the satellite tiles, or None without a token."""
+    tk = token()
+    if not tk:
+        return None
+    url = "https://api.mapbox.com/styles/v1/mapbox/satellite-v9/tiles/512/{z}/{x}/{y}?access_token=" + tk
+    return (lambda z, x, y: url.format(z=z, x=x, y=y)), CACHE, "jpg", TILE

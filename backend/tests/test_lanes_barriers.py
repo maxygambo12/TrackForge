@@ -188,3 +188,41 @@ def test_trees_have_solid_trunks_and_realistic_sizes():
     heights = cp[:, 2].reshape(-1, 4).max(1).reshape(4, -1)[0]
     wood_h = heights[K == G.TREE_WOOD]
     assert wood_h.min() > 9.5 and wood_h.max() < 20.5  # woods: 10-20 m trees
+
+
+def test_speed_limit_signs_where_the_limit_changes():
+    from app.pipeline.furniture import build_furniture, speed_from_sign, speed_sign_spots, tex_signs
+    from app.pipeline.network import parse_maxspeed
+
+    assert parse_maxspeed("35 mph") == (35.0, "mph") and parse_maxspeed("50") == (50.0, "km/h")
+    assert parse_maxspeed("none") is None and parse_maxspeed("FR:urban") is None
+    assert speed_from_sign({"traffic_sign": "DE:274[60]"}) == (60.0, "km/h")
+    assert speed_from_sign({"traffic_sign": "US:R2-1", "maxspeed": "45 mph"}) == (45.0, "mph")
+    assert speed_from_sign({"traffic_sign": "DE:206"}) is None  # a stop sign, not a speed limit
+
+    road = _line(0, 4000, kind="main")
+    road.speed = np.where(road.xy[:, 0] < 2000, 30.0, 50.0)
+    road.speed_unit = "mph"
+    net = Network([road], road, [])
+    spots = speed_sign_spots(net)
+    at_change = [(p, f, v) for p, f, v in spots if abs(p[0] - 2000) < 30]
+    assert {v for _, _, v in at_change} == {30.0, 50.0}  # one for each direction
+    for p, f, v in at_change:  # each faces the traffic it is for, standing on its right
+        travel = -f
+        assert (v == 50.0) == (travel[0] > 0)
+        assert np.sign(p[1]) == (-1 if travel[0] > 0 else 1)
+    model = G.TerrainModel(lambda xy: np.zeros(len(xy)), road_samples(net))
+    meshes, counts, atlas = build_furniture(net, model, [(1000.0, -6.0, "traffic_sign", {"traffic_sign": "US:R2-1[30]"})],
+                                            us_style=True)
+    assert counts["speed_signs"] >= 4 and atlas.size == (256 * 5, 256)  # stop, yield, bus + 30, 50
+    assert tex_signs((25, 55), us_style=False).size == (256 * 5, 256)
+
+
+def test_detached_houses_are_houses_with_proper_walls():
+    from shapely.geometry import box
+    fp = box(0, 0, 18, 14)  # 252 m2 untagged footprint
+    assert G.plan_building(fp, "yes", None, None, sparse=True).style == "house"
+    assert G.plan_building(fp, "yes", None, None, sparse=False).style == "apartments"  # town block
+    spec = G.plan_building(fp, "yes", 5.0, None, sparse=True)  # ML height to the ridge: 5 m
+    assert spec.roof_shape != "flat" and spec.wall_height >= 2.6
+    assert abs(spec.wall_height + spec.roof_height - 5.0) < 1e-6  # total height kept

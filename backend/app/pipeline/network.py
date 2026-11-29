@@ -58,6 +58,8 @@ class RoadLine:
     lit: bool = False  # OSM lit=yes (street lamps along it)
     lanes: np.ndarray | None = None  # per point: number of lanes (markings), default 2
     oneway: np.ndarray | None = None  # per point: one-way carriageway (no centre line)
+    speed: np.ndarray | None = None  # per point: posted speed limit (NaN unknown), in speed_unit
+    speed_unit: str = "km/h"
     s: np.ndarray = field(init=False)
 
     def __post_init__(self):
@@ -88,6 +90,21 @@ class Network:
 
 
 MAX_LANES = 6
+
+
+def parse_maxspeed(v) -> tuple[float, str] | None:
+    """OSM maxspeed -> (number, "km/h" | "mph"); None for "none", "signals", zones like
+    "FR:urban" and anything else without a number."""
+    if v is None:
+        return None
+    t = str(v).split(";")[0].strip().lower()
+    unit = "mph" if "mph" in t else "km/h"
+    num = "".join(ch for ch in t.replace("mph", "").replace("km/h", "") if ch.isdigit() or ch == ".")
+    try:
+        x = float(num)
+    except ValueError:
+        return None
+    return (x, unit) if 3 <= x <= 160 else None
 
 
 def is_oneway(tags: dict) -> bool:
@@ -375,8 +392,14 @@ def road_mode(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap
         tags = [vw[m].tags for m in match]
         hw = np.array([half_width_from_tags(t) for t in tags])
         key = np.array([min(lanes_from_tags(t), MAX_LANES) * 2 + int(is_oneway(t)) for t in tags])
+        sp = [parse_maxspeed(t.get("maxspeed")) for t in tags]
     else:
         hw, key = np.full(len(xy), 3.5), np.full(len(xy), 4)
+        sp = [None] * len(xy)
+    units = [u for v in sp if v for u in [v[1]]]
+    speed_unit = max(set(units), key=units.count) if units else "km/h"
+    speed = _clean_runs(np.array([v[0] if v and v[1] == speed_unit else -1.0 for v in sp]), int(100 / STEP), closed)
+    speed = np.where(speed < 0, np.nan, speed)
     key = _clean_runs(key, int(60 / STEP), closed)  # lane changes: no blips shorter than 60 m
     # widths change gently (no steps in the ribbon)
     hw = moving_average(_median(hw, 25), 31, closed)
@@ -385,7 +408,7 @@ def road_mode(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap
                 for w in ways if len(w.coords) >= 2]
     lit_frac = np.nanmean(_nearest_way_hw(lit_ways, xy[::10], max_d=15.0)) if lit_ways else 0.0
     line = RoadLine(xy, np.zeros(len(xy)), hw, closed=closed, kind="main", lit=bool(lit_frac > 0.5),
-                    lanes=key // 2, oneway=(key % 2).astype(bool))
+                    lanes=key // 2, oneway=(key % 2).astype(bool), speed=speed, speed_unit=speed_unit)
     line.h_dem = _sample_h(hm, proj, xy)
     line.h = smooth_heights(line.h_dem, line.s, closed)  # provisional; the solver refines it
     if structures:
@@ -640,7 +663,9 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
             kind = tags.get("highway", "road")
             ln = RoadLine(rs, np.zeros(len(rs)), hw, kind=kind, name=tags.get("name", ""), ends=tuple(keys),
                           lit=tags.get("lit") in ("yes", "24/7", "automatic", "sunset-sunrise"),
-                          lanes=np.full(len(rs), lanes_from_tags(tags)), oneway=np.full(len(rs), is_oneway(tags)))
+                          lanes=np.full(len(rs), lanes_from_tags(tags)), oneway=np.full(len(rs), is_oneway(tags)),
+                          speed=np.full(len(rs), (parse_maxspeed(tags.get("maxspeed")) or (np.nan,))[0]),
+                          speed_unit=(parse_maxspeed(tags.get("maxspeed")) or (0, "km/h"))[1])
             ln.h_dem = _sample_h(hm, proj, rs)
             ln.h = smooth_heights(ln.h_dem, ln.s, False)  # provisional; the solver refines it
             code = struct_code(tags) if structures else 0

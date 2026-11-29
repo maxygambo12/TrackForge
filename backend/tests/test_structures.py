@@ -99,7 +99,7 @@ def test_furniture_placement():
     net = Network([ln], ln, [])
     model = G.TerrainModel(lambda xy: np.zeros(len(xy)), road_samples(net))
     items = [(0.0, 0.0, "traffic_signals", {}), (20.0, 1.0, "stop", {}), (-30.0, 0.0, "crossing", {"crossing": "zebra"})]
-    meshes, counts = build_furniture(net, model, items)
+    meshes, counts, _ = build_furniture(net, model, items)
     assert counts["traffic_signals"] == 1 and counts["signs"] == 1 and counts["crossings"] == 1
     assert counts["street_lamps"] >= 4  # automatic lamps along a lit road
     poles = meshes["poles"].arrays()[0]

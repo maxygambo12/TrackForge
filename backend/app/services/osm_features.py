@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import dataclass, field
 
 from shapely.geometry import LineString, Point, Polygon
@@ -43,6 +44,7 @@ class Features:
 
 
 FURNITURE = {"traffic_signals", "stop", "give_way", "street_lamp", "crossing", "bus_stop"}
+FRESH_DAYS = 2.0  # re-download after this, so edits made in OpenStreetMap show up in builds
 # barriers that line roads (fences, hedges and the like are property boundaries: not modelled)
 BARRIERS = {"guard_rail", "jersey_barrier", "concrete_block", "wall", "retaining_wall"}
 
@@ -59,8 +61,8 @@ def _num(v) -> float | None:
 def _query(bbox) -> dict:
     w, s, e, n = (round(v, 4) for v in bbox)
     key = hashlib.sha1(f"{w},{s},{e},{n}".encode()).hexdigest()[:16]
-    path = CACHE / f"feat4_{key}.json"  # v4: + road barriers
-    if path.exists():
+    path = CACHE / f"feat5_{key}.json"  # v5: + traffic signs
+    if path.exists() and time.time() - path.stat().st_mtime < FRESH_DAYS * 86400:
         return json.loads(path.read_text("utf-8"))
     b = f"({s},{w},{n},{e})"
     q = (
@@ -73,16 +75,17 @@ def _query(bbox) -> dict:
         f'node["natural"="tree"]{b};'
         f'node["highway"~"^(traffic_signals|stop|give_way|street_lamp|crossing|bus_stop)$"]{b};'
         f'way["barrier"~"^(guard_rail|jersey_barrier|concrete_block|wall|retaining_wall)$"]{b};'
+        f'node["traffic_sign"]{b};'
         ");out body geom;"
     )
     try:
         data = _query_raw(q)
     except Exception:
-        # Overpass unreachable: an area cached before barriers were added (v3) still has its
-        # buildings, trees and furniture; better that than losing them all
-        old = CACHE / f"feat3_{key}.json"
-        if old.exists():
-            return json.loads(old.read_text("utf-8"))
+        # Overpass unreachable: an older copy (stale, or from before signs / barriers were
+        # added) still has the buildings, trees and furniture; better than losing them all
+        for old in (path, CACHE / f"feat4_{key}.json", CACHE / f"feat3_{key}.json"):
+            if old.exists():
+                return json.loads(old.read_text("utf-8"))
         raise
     path.write_text(json.dumps(data), "utf-8")
     return data
@@ -116,6 +119,8 @@ def fetch_features(bbox) -> Features:
         if t == "node":
             if tags.get("highway") in FURNITURE:
                 furniture.append((el["lon"], el["lat"], tags["highway"], tags))
+            elif "traffic_sign" in tags:
+                furniture.append((el["lon"], el["lat"], "traffic_sign", tags))
             elif tags.get("natural") == "tree":
                 points.append(Point(el["lon"], el["lat"]))
             continue

@@ -21,7 +21,7 @@ from ..export.preview import write_glb
 from ..geo.projection import LocalProjection, enu_to_ac
 from ..services import geocode
 from ..services.elevation import load_heightmap
-from ..services.imagery import load_satellite, token as imagery_token
+from ..services.imagery import load_satellite, tile_source as imagery_tile_source, token as imagery_token
 from ..services.osm_features import Features, fetch_features
 from ..services.overture import fetch_buildings as fetch_overture_buildings
 from ..services.overpass import roads_in_bbox
@@ -33,6 +33,7 @@ from . import package as PK
 from . import textures as TX
 from .meshutil import MeshBuilder, grid_chunks, submesh
 from .network import Network, area_mode, road_mode_with_side_roads, road_samples, road_surface
+from .sat_trees import satellite_trees
 from .scene import Dummy, Material, Mesh, Scene, Texture, dummy_matrix, vertex_normals
 
 STEPS = [
@@ -431,9 +432,14 @@ class Builder:
             b_polys_enu = [c[1] for c in cand]
             walls: dict = {}
             rflat, rpitch = MeshBuilder(), MeshBuilder()
-            for _, poly, b in cand:
+            # how built-up it is around each building (detached houses vs town blocks)
+            from shapely import STRtree as _STR
+            cents = [c[1].centroid for c in cand]
+            ctree = _STR(cents) if cents else None
+            for i, (_, poly, b) in enumerate(cand):
+                sparse = ctree is not None and len(ctree.query(cents[i].buffer(50.0))) - 1 <= 12
                 spec = G.plan_building(poly, b.kind, b.height, b.levels, b.min_height, b.roof_shape,
-                                       b.roof_height, b.roof_levels)
+                                       b.roof_height, b.roof_levels, sparse=sparse)
                 if G.build_building(spec, model, walls, rflat, rpitch):
                     n_b += 1
             for style, mb in walls.items():
@@ -444,7 +450,7 @@ class Builder:
             self._roofs(rflat, rpitch)
         self.stats["buildings"] = n_b
         n_t = 0
-        if opt.trees and (feats.tree_areas or feats.tree_points or feats.tree_rows):
+        if opt.trees:
             self.p("objects", 0.6, "Scattering trees")
             areas = []
             for poly, dens in feats.tree_areas:
@@ -458,7 +464,21 @@ class Builder:
             excl = G_road_band(net, G.SHOULDER + 4.0)
             if b_polys_enu:
                 excl = unary_union([excl] + [p.buffer(1.5) for p in b_polys_enu])
-            P, K = G.scatter_trees(areas, pts, rows, excl, domain, cap=30000, near=LineString(net.main.xy))
+            sat_p = sat_k = None
+            src = imagery_tile_source() if (opt.satellite and not self.offline) else None
+            if src is not None:  # trees where the photo unmistakably shows canopy
+                self.p("objects", 0.62, "Finding trees in the satellite photo")
+                try:
+                    url_for, cache, ext, tsize = src
+                    sat_p, sk = satellite_trees(domain, self.proj, excl, url_for, cache, ext, tsize)
+                    sat_k = np.where(sk == 0, G.TREE_WOOD, G.TREE_PARK)
+                    self.stats["trees_from_satellite"] = int(len(sat_p))
+                except BuildCancelled:
+                    raise
+                except Exception as ex:  # optional: OSM trees still come through
+                    self.warnings.append(f"Trees from the satellite photo skipped: {ex}")
+            P, K = G.scatter_trees(areas, pts, rows, excl, domain, cap=30000, near=LineString(net.main.xy),
+                                   extra=(sat_p, sat_k) if sat_p is not None else None)
             if len(P):
                 self.material("tree", "tree.dds", TX.tree_sprite(), alpha=True, ksAmbient=0.5, ksDiffuse=0.4)
                 self.material("tree_bark", "bark.dds", TX.bark(), ksAmbient=0.45, ksDiffuse=0.5)
@@ -478,11 +498,13 @@ class Builder:
                 x, y = self.proj.fwd(lon, lat)
                 if domain.contains(Point(float(x), float(y))):
                     items.append((float(x), float(y), kind, tags))
-            fm, counts = build_furniture(net, model, items)
+            # US-style signs where limits are in mph on the American side of the Atlantic
+            us = net.main.speed_unit == "mph" and float(self.proj.inv_pts(net.main.xy[:1])[0][0]) < -30
+            fm, counts, atlas = build_furniture(net, model, items, us_style=us)
             mats = {"poles": ("street_metal", "metal.dds", F.tex_metal(), False),
                     "lamps": ("street_metal", "metal.dds", F.tex_metal(), False),
                     "heads": ("signal_head", "signal_head.dds", F.tex_signal_head(), False),
-                    "signs": ("road_signs", "road_signs.dds", F.tex_signs(), True),
+                    "signs": ("road_signs", "road_signs.dds", atlas, True),
                     "zebra": ("zebra_paint", "zebra.dds", F.tex_white(), False)}
             for key, mb in fm.items():
                 if mb.empty():
