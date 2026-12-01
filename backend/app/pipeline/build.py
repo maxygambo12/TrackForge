@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
+import shapely
 from PIL import Image, ImageDraw
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
@@ -22,7 +23,8 @@ from ..geo.projection import LocalProjection, enu_to_ac
 from ..services import geocode
 from ..services.elevation import load_heightmap
 from ..services.imagery import load_satellite, tile_source as imagery_tile_source, token as imagery_token
-from ..services.osm_features import Features, fetch_features
+from ..services.lidar import provider_for as lidar_provider_for
+from ..services.osm_features import Building, Features, fetch_features
 from ..services.overture import fetch_buildings as fetch_overture_buildings
 from ..services.overpass import roads_in_bbox
 from ..services.tiles import tile_bounds
@@ -33,6 +35,7 @@ from . import package as PK
 from . import textures as TX
 from .meshutil import MeshBuilder, grid_chunks, submesh
 from .network import Network, area_mode, road_mode_with_side_roads, road_samples, road_surface
+from . import real3d as R3
 from .sat_trees import satellite_trees
 from .scene import Dummy, Material, Mesh, Scene, Texture, dummy_matrix, vertex_normals
 
@@ -57,6 +60,7 @@ class BuildOptions:
     walls: bool = False
     side_roads: bool = True  # road mode: also model every road inside the corridor
     fill_buildings: bool = True  # add Overture (ML) footprints where OSM has no building
+    real_3d: bool = True  # measured buildings / trees: local LiDAR, else the worldwide canopy map
     bridges: bool = True
     street_furniture: bool = True  # traffic lights, signs, lamps, zebra crossings
 
@@ -378,12 +382,53 @@ class Builder:
                 self.add_mesh(f"1GRASS_terrain_t{k}", name, p, u, t, n, cast_shadows=False)
                 k += 1
 
+    def _real_3d(self, feats, opt):
+        """Local LiDAR where a provider covers the route: give mapped buildings their measured
+        height and roof, add the buildings no map has, and return measured trees (P, H, W).
+        None when no LiDAR covers the route (the canopy map then supplies trees)."""
+        domain = self.domain
+        dom_ll = Polygon(self.proj.inv_pts(np.asarray(domain.convex_hull.exterior.coords)))
+        try:
+            provider = lidar_provider_for(dom_ll)
+        except Exception as ex:
+            self.warnings.append(f"LiDAR coverage lookup failed: {ex}")
+            return None
+        if provider is None:
+            return None
+        self.p("objects", 0.02, f"Measuring buildings and trees from LiDAR ({provider.name})")
+        try:
+            lb, trees = R3.lidar_buildings_and_trees(
+                provider, domain, self.proj, progress=lambda f: self.p("objects", 0.02 + 0.08 * f,
+                                                                       "Measuring buildings and trees from LiDAR"))
+        except BuildCancelled:
+            raise
+        except Exception as ex:
+            self.warnings.append(f"LiDAR skipped: {ex}")
+            return None
+        self.stats["lidar"] = provider.name
+        self.stats["lidar_buildings"] = len(lb)
+        if opt.buildings and lb and feats is not None:
+            w, s, e, n = dom_ll.bounds
+            near = [b for b in feats.buildings if b.polygon.bounds[2] >= w and b.polygon.bounds[0] <= e
+                    and b.polygon.bounds[3] >= s and b.polygon.bounds[1] <= n]
+            existing = [(Polygon(self.proj.fwd_pts(np.asarray(b.polygon.exterior.coords))), b) for b in near]
+            existing = [(p if p.is_valid else p.buffer(0), b) for p, b in existing]
+            added = R3.apply_lidar_buildings(existing, lb)
+            for poly, h, roof in added:
+                ll = Polygon(self.proj.inv_pts(np.asarray(poly.exterior.coords)))
+                feats.buildings.append(Building(ll, h, None, kind="yes", roof_shape="gabled" if roof else "flat",
+                                                roof_height=roof or None))
+            self.stats["buildings_added_lidar"] = len(added)
+        self.stats["trees_source"] = provider.name
+        return trees
+
     def _objects(self, feats, opt):
         net, model, domain = self.net, self.model, self.domain
         if feats is None or not (opt.buildings or opt.trees or opt.street_furniture):
             self.p("objects", 1.0, "Skipped")
             return
         band = G_road_band(net, G.SHOULDER + 0.3)  # paved road + shoulder: no buildings on it
+        real_trees = self._real_3d(feats, opt) if opt.real_3d and not self.offline else None
         n_b = 0
         b_polys_enu = []
         if opt.buildings and feats.buildings:
@@ -465,8 +510,24 @@ class Builder:
             if b_polys_enu:
                 excl = unary_union([excl] + [p.buffer(1.5) for p in b_polys_enu])
             sat_p = sat_k = None
-            src = imagery_tile_source() if (opt.satellite and not self.offline) else None
-            if src is not None:  # trees where the photo unmistakably shows canopy
+            extra = None
+            if real_trees is None and opt.real_3d and not self.offline:  # worldwide: canopy height map
+                self.p("objects", 0.61, "Reading the global tree canopy height map")
+                try:
+                    # the corridor itself (not its hull): long winding routes read far less
+                    dom_ll = shapely.transform(domain.buffer(0), lambda c: self.proj.inv_pts(c))
+                    real_trees = R3.canopy_map_trees(dom_ll, self.proj, exclude=excl)
+                    self.stats["trees_source"] = "canopy height map (Meta & WRI, CC BY 4.0)"
+                except BuildCancelled:
+                    raise
+                except Exception as ex:
+                    self.warnings.append(f"Global canopy height map unavailable: {ex}")
+            if real_trees is not None and len(real_trees[0]):
+                rp, rh, rw = real_trees
+                extra = (rp, np.where(rh >= 12, G.TREE_WOOD, G.TREE_PARK), rh, rw)
+                self.stats["trees_measured"] = int(len(rp))
+            src = imagery_tile_source() if (extra is None and opt.satellite and not self.offline) else None
+            if src is not None:  # fallback: trees where the photo unmistakably shows canopy
                 self.p("objects", 0.62, "Finding trees in the satellite photo")
                 try:
                     url_for, cache, ext, tsize = src
@@ -477,13 +538,15 @@ class Builder:
                     raise
                 except Exception as ex:  # optional: OSM trees still come through
                     self.warnings.append(f"Trees from the satellite photo skipped: {ex}")
-            P, K = G.scatter_trees(areas, pts, rows, excl, domain, cap=30000, near=LineString(net.main.xy),
-                                   extra=(sat_p, sat_k) if sat_p is not None else None)
+            if extra is None and sat_p is not None:
+                extra = (sat_p, sat_k)
+            P, K, TH, TW = G.scatter_trees(areas, pts, rows, excl, domain, cap=30000, near=LineString(net.main.xy),
+                                           extra=extra, return_sizes=True)
             if len(P):
                 self.material("tree", "tree.dds", TX.tree_sprite(), alpha=True, ksAmbient=0.5, ksDiffuse=0.4)
                 self.material("tree_bark", "bark.dds", TX.bark(), ksAmbient=0.45, ksDiffuse=0.5)
                 tmb, trunk_mb = MeshBuilder(), MeshBuilder()
-                G.build_trees(P, model, tmb, kinds=K, trunks=trunk_mb)
+                G.build_trees(P, model, tmb, kinds=K, trunks=trunk_mb, heights=TH, widths=TW)
                 pos, uv, nrm, idx = tmb.arrays()
                 self.add_mesh("trees", "tree", pos, uv, idx, nrm, group="objects", cast_shadows=True, chunk=300.0)
                 pos, uv, nrm, idx = trunk_mb.arrays()  # solid trunks: you hit a tree (WALL surface)

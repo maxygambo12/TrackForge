@@ -1016,16 +1016,18 @@ TREE_SIZE = {TREE_WOOD: ((10.0, 20.0), (0.35, 0.5)), TREE_PARK: ((6.0, 12.0), (0
              TREE_STREET: ((6.0, 12.0), (0.45, 0.6)), TREE_ROW: ((8.0, 14.0), (0.4, 0.55))}
 
 
-def scatter_trees(areas_enu, points_enu, rows_enu, exclude, domain, cap: int, seed: int = 11, near=None, extra=None):
+def scatter_trees(areas_enu, points_enu, rows_enu, exclude, domain, cap: int, seed: int = 11, near=None, extra=None,
+                  return_sizes: bool = False):
     """Tree positions (N, 2) and their setting (N,): TREE_WOOD / PARK / STREET / ROW.
 
     areas_enu: [(polygon, trees per m2)] (dense = woods); points: individually mapped trees;
-    rows: tree rows (a tree every 7 m); extra: (points, kinds) from elsewhere (the satellite
-    photo). Over the cap, the trees nearest `near` (the route, a shapely geometry) are kept,
-    so the scenery you drive past stays dense.
+    rows: tree rows (a tree every 7 m); extra: (points, kinds[, heights, widths]) from
+    elsewhere (LiDAR, the canopy height map, the satellite photo). Over the cap, the trees
+    nearest `near` (the route, a shapely geometry) are kept, so the scenery you drive past
+    stays dense. return_sizes: also return measured heights / widths (NaN where unknown).
     """
     rng = np.random.default_rng(seed)
-    out, kinds = [], []
+    out, kinds, hs, ws = [], [], [], []
     for poly, dens in areas_enu:
         poly = poly.intersection(domain)
         if poly.is_empty:
@@ -1047,28 +1049,34 @@ def scatter_trees(areas_enu, points_enu, rows_enu, exclude, domain, cap: int, se
             r = np.asarray([ln.interpolate(t).coords[0] for t in np.arange(0, L, 7.0)])
             out.append(r)
             kinds.append(np.full(len(r), TREE_ROW))
+    for o in out:
+        hs.append(np.full(len(o), np.nan))
+        ws.append(np.full(len(o), np.nan))
     if extra is not None and extra[0] is not None and len(extra[0]):
         out.append(np.asarray(extra[0], float))
         kinds.append(np.asarray(extra[1], int))
+        n = len(extra[0])
+        hs.append(np.asarray(extra[2], float) if len(extra) > 2 else np.full(n, np.nan))
+        ws.append(np.asarray(extra[3], float) if len(extra) > 3 else np.full(n, np.nan))
     if not out:
-        return np.zeros((0, 2)), np.zeros(0, int)
-    P, K = np.vstack(out), np.concatenate(kinds)
+        empty = (np.zeros((0, 2)), np.zeros(0, int))
+        return empty + (np.zeros(0), np.zeros(0)) if return_sizes else empty
+    P, K, H, W = np.vstack(out), np.concatenate(kinds), np.concatenate(hs), np.concatenate(ws)
     keep = shapely.contains_xy(domain, P[:, 0], P[:, 1])
     if exclude is not None and not exclude.is_empty and len(P):
         keep &= ~shapely.contains_xy(exclude, P[:, 0], P[:, 1])
-    P, K = P[keep], K[keep]
-    order = np.argsort(-K, kind="stable")  # mapped trees / rows survive thinning first
-    P, K = P[order], K[order]
-    idx = _thin_idx(P, 2.5)
-    P, K = P[idx], K[idx]
-    if len(P) > cap:
+    sel = np.nonzero(keep)[0]
+    sel = sel[np.argsort(-K[sel], kind="stable")]  # mapped trees / rows survive thinning first
+    sel = sel[_thin_idx(P[sel], 2.5)]
+    if len(sel) > cap:
         if near is not None:
-            d = shapely.distance(near, shapely.points(P))
-            sel = np.argsort(d)[:cap]
+            d = shapely.distance(near, shapely.points(P[sel]))
+            sel = sel[np.argsort(d)[:cap]]
         else:
-            sel = rng.choice(len(P), cap, replace=False)
-        P, K = P[sel], K[sel]
-    return P, K
+            sel = sel[rng.choice(len(sel), cap, replace=False)]
+    if return_sizes:
+        return P[sel], K[sel], H[sel], W[sel]
+    return P[sel], K[sel]
 
 
 def _thin_idx(P, cell):
@@ -1081,9 +1089,10 @@ def _thin_idx(P, cell):
 
 
 def build_trees(P: np.ndarray, model: TerrainModel, mb: MeshBuilder, kinds=None, trunks: MeshBuilder | None = None,
-                seed: int = 12):
+                seed: int = 12, heights=None, widths=None):
     """Crossed alpha cards for the crowns (mb) and solid trunks (trunks: 6-sided, with
-    collision: you hit a tree, you don't drive through it). Size follows the setting."""
+    collision: you hit a tree, you don't drive through it). Size follows the setting, or the
+    measured heights / crown widths (LiDAR, canopy map) where given (NaN = use the setting)."""
     if len(P) == 0:
         return
     rng = np.random.default_rng(seed)
@@ -1094,6 +1103,13 @@ def build_trees(P: np.ndarray, model: TerrainModel, mb: MeshBuilder, kinds=None,
         m = kinds == k
         H[m] = rng.uniform(h0, h1, m.sum())
         W[m] = H[m] * rng.uniform(w0, w1, m.sum())
+    if heights is not None:
+        mh = np.isfinite(heights)
+        H[mh] = np.clip(np.asarray(heights)[mh], 3.0, 45.0)
+        if widths is not None:
+            mw = mh & np.isfinite(widths)
+            W[mw] = np.asarray(widths)[mw]
+        W[mh] = np.clip(np.where(np.isfinite(W[mh]) & (W[mh] > 0), W[mh], 0.45 * H[mh]), 2.0, 16.0)
     rot = rng.uniform(0, math.pi, len(P))
     quads_pos, quads_uv = [], []
     for k, ang in enumerate((0.0, math.pi / 2)):

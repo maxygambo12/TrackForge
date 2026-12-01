@@ -13,6 +13,7 @@ export interface Options {
   walls: boolean;
   side_roads: boolean;
   fill_buildings: boolean;
+  real_3d: boolean;
   bridges: boolean;
   street_furniture: boolean;
 }
@@ -162,7 +163,7 @@ export const useStore = create<State>((set, get) => {
     name: "",
     options: {
       buildings: true, trees: true, satellite: true, walls: false, side_roads: true,
-      fill_buildings: true, bridges: true, street_furniture: true,
+      fill_buildings: true, real_3d: true, bridges: true, street_furniture: true,
     },
     toast: null,
 

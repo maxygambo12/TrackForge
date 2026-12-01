@@ -59,6 +59,7 @@ class OptionsModel(BaseModel):
     walls: bool = False
     side_roads: bool = True
     fill_buildings: bool = True
+    real_3d: bool = True
     bridges: bool = True
     street_furniture: bool = True
 
