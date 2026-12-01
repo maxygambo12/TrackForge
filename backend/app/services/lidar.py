@@ -7,8 +7,9 @@ vegetation, 6 building) and each point's number of returns (several = vegetation
 * USGS 3DEP (United States, public domain): the Entwine Point Tile (EPT) copies in the AWS
   open-data bucket usgs-lidar-public. The newest survey covering each area wins.
 
-Add other countries (England's EA LiDAR, Netherlands AHN, Denmark, Spain PNOA, ...) as
-further providers with the same two methods; build.py uses whichever covers the route.
+Countries that publish surface / terrain height grids instead of points are in services.dsm;
+providers_for() returns every source that may cover an area, point clouds first, and real3d
+picks per tile whichever actually has data there.
 """
 from __future__ import annotations
 
@@ -68,6 +69,9 @@ class USGS3DEP:
         hits = [i for i in tree.query(area_ll) if geoms[i].intersects(area_ll)]
         hits.sort(key=lambda i: -years[i])
         return [(names[i], years[i], urls[i], geoms[i]) for i in hits]
+
+    def covers(self, area_ll):
+        return bool(self.coverage(area_ll))
 
     # ---- EPT
     @staticmethod
@@ -184,18 +188,21 @@ class USGS3DEP:
         return np.vstack(parts_xyz), np.concatenate(parts_c), np.concatenate(parts_nr)
 
 
-PROVIDERS = [USGS3DEP()]
+def _providers():
+    from .dsm import RASTER_PROVIDERS
+    return [USGS3DEP()] + RASTER_PROVIDERS
 
 
-def provider_for(area_ll):
-    """The first provider with data covering most of the area, or None."""
+PROVIDERS = _providers()
+
+
+def providers_for(area_ll):
+    """Every provider that may have data somewhere in the area (point clouds first)."""
+    out = []
     for p in PROVIDERS:
         try:
-            cov = p.coverage(area_ll)
+            if p.covers(area_ll):
+                out.append(p)
         except Exception:
             continue
-        if cov:
-            covered = shapely.unary_union([g for *_, g in cov]).intersection(area_ll).area
-            if covered > 0.5 * area_ll.area:
-                return p
-    return None
+    return out

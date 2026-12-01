@@ -2,10 +2,14 @@
 
 Two layers, best first:
 
-* Local LiDAR (services.lidar, e.g. USGS 3DEP): every building's outline, height and roof
-  shape, and every tree's position and height, from airborne laser points. Surveys that only
-  label ground are classified here: roofs are smooth surfaces where the laser comes back once,
-  trees are rough and return several echoes.
+* Local LiDAR: every building's outline, height and roof shape, and every tree's position
+  and height. Either airborne laser points (services.lidar, USGS 3DEP) or a country's surface
+  and terrain height grids (services.dsm: NL, England, France, Flanders, NRW, Poland,
+  Switzerland, Canada, New Zealand). Each 600 m tile uses the first source with data there,
+  so a route crossing a border uses each side's survey. Unlabelled data is classified here:
+  roofs are smooth surfaces where the laser comes back once, trees are rough (and return
+  several echoes, when the points say so). Mapped buildings get their measured height from
+  either; only point clouds add buildings no map has.
 * Worldwide canopy height map (services.canopy_map, Meta & WRI ~1 m): every tree crown's
   position and height, anywhere.
 
@@ -128,14 +132,41 @@ def _grids(xy, z, cls, nr, x0, y0, nx, ny):
     return ground, surf, cnt, multi, bld, veg
 
 
-def _classify(ground, surf, cnt, multi, bld, veg):
-    """(building mask, vegetation height grid) for a tile."""
+def planar_share(z, tol=0.15, win=7):
+    """Share of each cell's win x win neighbourhood lying on a local plane (3 x 3 plane fit
+    residual under tol metres). Roofs are made of planes; tree crowns are not."""
+    def f(a):
+        return ndi.uniform_filter(a, 3)
+    x = np.broadcast_to(np.arange(z.shape[1], dtype=float)[None, :], z.shape)
+    y = np.broadcast_to(np.arange(z.shape[0], dtype=float)[:, None], z.shape)
+    mz, mx, my = f(z), f(x), f(y)
+    vx, vy = f(x * x) - mx * mx, f(y * y) - my * my
+    cxz, cyz = f(x * z) - mx * mz, f(y * z) - my * mz
+    res = f(z * z) - mz * mz - cxz ** 2 / np.maximum(vx, 1e-9) - cyz ** 2 / np.maximum(vy, 1e-9)
+    return ndi.uniform_filter((np.sqrt(np.maximum(res, 0.0)) < tol).astype(float), win)
+
+
+def _classify(ground, surf, cnt, multi, bld, veg, raster=False, known=None):
+    """(building mask, height above ground, vegetation height grid) for a tile. raster: a
+    surface height grid with no echo information. known: mask of mapped building footprints
+    (never trees)."""
     hag = np.where(np.isfinite(surf), surf - ground, 0.0)
     hag = np.where(hag > 0, hag, 0.0)
     # fill single empty cells (sparse points) so roofs and crowns are continuous
     filled = np.where(cnt > 0, hag, ndi.maximum_filter(hag, size=3))
     labelled = bld.sum() > 50
-    if labelled:  # the survey labelled buildings: use its labels
+    planar = None
+    if raster:
+        # only the shape of the surface to go on: roofs are planes, crowns are not (checked
+        # against mapped buildings in FR / NL / CH / England: per-cell AUC 0.87-0.95). Good
+        # enough to keep trees off roofs, not to vouch for a new building (see below).
+        planar = planar_share(filled)
+        seed = ndi.binary_opening((filled > 2.5) & (planar > 0.6), np.ones((3, 3)))
+        loose = (filled > 2.0) & (planar > 0.25)
+        bmask = ndi.binary_propagation(seed, mask=loose)
+        bmask = ndi.binary_fill_holes(ndi.binary_closing(bmask, np.ones((3, 3))))
+        bmask |= ndi.binary_dilation(bmask) & (filled > 2.0)
+    elif labelled:  # the survey labelled buildings: use its labels
         bmask = ndi.binary_closing((ndi.maximum_filter(bld, size=3) > 0) & (filled > 2.0), np.ones((3, 3)))
     else:
         # roofs: seeds where the surface is smooth and the laser came back once, grown into
@@ -150,11 +181,13 @@ def _classify(ground, surf, cnt, multi, bld, veg):
         bmask = ndi.binary_fill_holes(ndi.binary_closing(bmask, np.ones((3, 3))))
         # the roof edge is a drop, so it reads as rough: give each roof its edge cells back
         bmask |= ndi.binary_dilation(bmask) & (filled > 2.0)
-    near_b = ndi.binary_dilation(bmask, iterations=2)
+    near_b = ndi.binary_dilation(bmask | known if known is not None else bmask, iterations=2)
     vegh = np.where((filled > 2.0) & ~near_b, filled, 0.0)
     if labelled and veg.sum() > 50:
         vegh = np.where(ndi.maximum_filter(veg, size=3) > 0, vegh, 0.0)
-    return bmask, filled, vegh
+    if planar is not None:  # unmapped flat roofs are not trees either
+        vegh = np.where(ndi.uniform_filter(planar, 5) < 0.45, vegh, 0.0)
+    return bmask, filled, vegh, planar
 
 
 def _buildings_from_mask(bmask, hag, x0, y0, core):
@@ -186,7 +219,8 @@ def _buildings_from_mask(bmask, hag, x0, y0, core):
             continue
         poly = poly.simplify(0.8, preserve_topology=True)
         mrr = poly.minimum_rotated_rectangle
-        if mrr.geom_type == "Polygon" and poly.area / max(mrr.area, 1e-6) >= 0.72:
+        rect = poly.area / max(mrr.area, 1e-6) if mrr.geom_type == "Polygon" else 0.0
+        if rect >= 0.72:
             poly = mrr  # a compact blob is a rectangular building: square it up
         hv = hag[sl][sub]
         if poly.area < 20 or poly.area / max(poly.convex_hull.area, 1) < 0.5 or np.percentile(hv, 90) < 2.5:
@@ -197,38 +231,139 @@ def _buildings_from_mask(bmask, hag, x0, y0, core):
     return out
 
 
-def lidar_buildings_and_trees(provider, domain, proj, progress=None):
-    """Buildings [(poly ENU, height, roof height)] and trees (P, H, W) from LiDAR over domain."""
+def _raster_grids(surf, ground):
+    """_grids' outputs from a surface / terrain height grid pair (no echo information)."""
+    have = np.isfinite(ground)
+    if have.sum() < 0.02 * have.size:
+        return None
+    if not have.all():  # terrain models leave holes under buildings and water: nearest ground
+        idx = ndi.distance_transform_edt(~have, return_distances=False, return_indices=True)
+        ground = ground[tuple(idx)]
+    ground = ndi.median_filter(ground.astype(float), size=3)
+    ok = np.isfinite(surf)
+    s = np.where(ok, surf, -np.inf)
+    zeros = np.zeros(surf.shape, np.int64)
+    return ground, s, ok.astype(np.int64), zeros, zeros, zeros
+
+
+def _tile_grids(provider, area_ll, proj, x0, y0, nx, ny):
+    """(grids for _classify, share of the tile with data) from one provider, or None."""
+    if hasattr(provider, "grids"):  # surface / terrain rasters
+        yy, xx = np.mgrid[0:ny, 0:nx]
+        g = provider.grids(x0 + (xx + 0.5) * CELL, y0 + (yy + 0.5) * CELL, proj)
+        if g is None:
+            return None
+        share = float(np.isfinite(g[0]).mean())
+        out = _raster_grids(*g)
+        return (out, share, True) if out is not None else None
+    xyz, cls, nr = provider.points(area_ll)
+    if len(xyz) < 100:
+        return None
+    lon, lat = merc_to_lonlat(xyz[:, 0], xyz[:, 1])
+    e, n = proj.fwd(lon, lat)
+    g = _grids(np.column_stack([e, n]), xyz[:, 2], cls, nr, x0, y0, nx, ny)
+    if g is None:
+        return None
+    hit = ndi.maximum_filter((g[2] > 0).astype(np.uint8), size=7) > 0  # cells near a return
+    return g, float(hit.mean()), False
+
+
+def _measure_footprints(footprints, idx, hag, x0, y0, out):
+    """Measured (height, roof height) of mapped footprints idx from the height grid."""
+    ny, nx = hag.shape
+    for i in idx:
+        poly = footprints[i]
+        inner = poly.buffer(-0.6)  # off the walls: eaves overhang and resampling blur
+        if inner.is_empty or inner.area < 4:
+            inner = poly
+        a, b, c, d = inner.bounds
+        c0, c1 = max(int((a - x0) / CELL), 0), min(int(np.ceil((c - x0) / CELL)), nx)
+        r0, r1 = max(int((b - y0) / CELL), 0), min(int(np.ceil((d - y0) / CELL)), ny)
+        if c1 <= c0 or r1 <= r0:
+            continue
+        yy, xx = np.mgrid[r0:r1, c0:c1]
+        inside = shapely.contains_xy(inner, x0 + (xx + 0.5) * CELL, y0 + (yy + 0.5) * CELL)
+        hv = hag[r0:r1, c0:c1][inside]
+        if len(hv) < 4 or np.percentile(hv, 90) < 2.0:
+            continue  # demolished, or a carport / shelter the survey sees through
+        # inside a known footprint the low cells are the eaves (not ground, as in a blob)
+        top, low = float(np.percentile(hv, 95)), float(np.percentile(hv, 10))
+        roof = min(top - low, 0.5 * top) if top - low > 1.0 else 0.0
+        out[i] = (top, roof)
+
+
+def lidar_buildings_and_trees(providers, domain, proj, progress=None, min_share=0.5, footprints=None,
+                              measured=None):
+    """Buildings [(poly ENU, height, roof height)], trees (P, H, W), the part of domain that was
+    measured (ENU polygon) and {provider name: tiles} from LiDAR / height grids over domain.
+    Each tile uses the first provider whose data covers at least min_share of it.
+    footprints: mapped building polygons (ENU); their cells are never trees, and when
+    `measured` (a dict) is given it receives {index: (height, roof height)} for each one."""
+    if not isinstance(providers, (list, tuple)):
+        providers = [providers]
+    footprints = footprints or []
+    ftree = shapely.STRtree(footprints) if footprints else None
     minx, miny, maxx, maxy = domain.bounds
     tiles = [(x, y) for y in np.arange(miny, maxy, TILE) for x in np.arange(minx, maxx, TILE)
              if domain.intersects(shapely.box(x, y, x + TILE, y + TILE))]
-    buildings, tp, th, tw = [], [], [], []
+    buildings, tp, th, tw, cores, used = [], [], [], [], [], {}
+    errors, fails = [], {}
     for k, (tx, ty) in enumerate(tiles):
         core = shapely.box(tx, ty, tx + TILE, ty + TILE).intersection(domain)
         x0, y0 = tx - MARGIN, ty - MARGIN
         nx = ny = int((TILE + 2 * MARGIN) / CELL)
         ring = np.array([[x0, y0], [x0 + nx * CELL, y0], [x0 + nx * CELL, y0 + ny * CELL], [x0, y0 + ny * CELL]])
         area_ll = shapely.Polygon(np.column_stack(proj.inv(ring[:, 0], ring[:, 1])))
-        xyz, cls, nr = provider.points(area_ll)
+        g = None
+        for prov in providers:
+            if fails.get(prov.name, 0) >= 2:
+                continue  # down: stop asking it for the rest of this build
+            try:
+                if not prov.covers(area_ll):
+                    continue
+                got = _tile_grids(prov, area_ll, proj, x0, y0, nx, ny)
+            except (IOError, OSError) as ex:  # one service down: try the next, keep going
+                errors.append(str(ex))
+                fails[prov.name] = fails.get(prov.name, 0) + 1
+                continue
+            if got is not None and got[1] >= min_share:
+                g, raster = got[0], got[2]
+                used[prov.name] = used.get(prov.name, 0) + 1
+                break
         if progress:
             progress((k + 1) / len(tiles))
-        if len(xyz) < 100:
-            continue
-        lon, lat = merc_to_lonlat(xyz[:, 0], xyz[:, 1])
-        e, n = proj.fwd(lon, lat)
-        g = _grids(np.column_stack([e, n]), xyz[:, 2], cls, nr, x0, y0, nx, ny)
         if g is None:
             continue
-        bmask, hag, vegh = _classify(*g)
-        buildings += _buildings_from_mask(bmask, hag, x0, y0, core)
+        cores.append(core)
+        known, mine = None, []
+        if ftree is not None:
+            win = shapely.box(x0, y0, x0 + nx * CELL, y0 + ny * CELL)
+            near = [int(i) for i in ftree.query(win)]
+            if near:
+                from rasterio.features import rasterize
+                from affine import Affine
+                known = rasterize([(footprints[i], 1) for i in near], out_shape=(ny, nx),
+                                  transform=Affine(CELL, 0, x0, 0, CELL, y0)).astype(bool)
+                mine = [i for i in near if core.contains(footprints[i].representative_point())]
+        bmask, hag, vegh, planar = _classify(*g, raster=raster, known=known)
+        if measured is not None and mine:
+            _measure_footprints(footprints, mine, hag, x0, y0, measured)
+        if not raster:
+            # height grids alone can't tell a dense crown from a small roof reliably (tested
+            # in FR / CA / England), so there they only measure mapped buildings; Overture's
+            # ML footprints fill map gaps. Point clouds (echo counts) add unmapped buildings.
+            buildings += _buildings_from_mask(bmask, hag, x0, y0, core)
         r, c, h, w = tree_peaks(vegh, CELL)
         if len(r):
             P = np.column_stack([x0 + (c + 0.5) * CELL, y0 + (r + 0.5) * CELL])
             keep = shapely.contains_xy(core, P[:, 0], P[:, 1])
             tp.append(P[keep]); th.append(h[keep]); tw.append(w[keep])
+    if not cores and errors:
+        raise IOError(errors[0])
+    covered = shapely.unary_union(cores) if cores else shapely.Polygon()
     if tp:
-        return buildings, (np.vstack(tp), np.concatenate(th), np.concatenate(tw))
-    return buildings, (np.zeros((0, 2)), np.zeros(0), np.zeros(0))
+        return buildings, (np.vstack(tp), np.concatenate(th), np.concatenate(tw)), covered, used
+    return buildings, (np.zeros((0, 2)), np.zeros(0), np.zeros(0)), covered, used
 
 
 # ----------------------------------------------------------------------------- merge

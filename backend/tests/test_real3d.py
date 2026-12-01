@@ -50,7 +50,7 @@ def _scene(seed=0):
 def test_lidar_classifies_house_and_tree_without_survey_labels():
     xy, z, cls, nr = _scene()
     g = R._grids(xy, z, cls, nr, 0.0, 0.0, 80, 80)
-    bmask, hag, vegh = R._classify(*g)
+    bmask, hag, vegh, _ = R._classify(*g)
     b = R._buildings_from_mask(bmask, hag, 0.0, 0.0, box(0, 0, 80, 80))
     assert len(b) == 1
     poly, h, roof = b[0]

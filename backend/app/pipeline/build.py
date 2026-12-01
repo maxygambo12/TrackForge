@@ -23,7 +23,7 @@ from ..geo.projection import LocalProjection, enu_to_ac
 from ..services import geocode
 from ..services.elevation import load_heightmap
 from ..services.imagery import load_satellite, tile_source as imagery_tile_source, token as imagery_token
-from ..services.lidar import provider_for as lidar_provider_for
+from ..services.lidar import providers_for as lidar_providers_for
 from ..services.osm_features import Building, Features, fetch_features
 from ..services.overture import fetch_buildings as fetch_overture_buildings
 from ..services.overpass import roads_in_bbox
@@ -383,44 +383,59 @@ class Builder:
                 k += 1
 
     def _real_3d(self, feats, opt):
-        """Local LiDAR where a provider covers the route: give mapped buildings their measured
-        height and roof, add the buildings no map has, and return measured trees (P, H, W).
-        None when no LiDAR covers the route (the canopy map then supplies trees)."""
+        """Local LiDAR / national height grids wherever a country publishes them: give mapped
+        buildings their measured height and roof, add the buildings no map has, and return
+        (measured trees (P, H, W), the measured part of the domain). None when nothing covers
+        the route (the canopy map then supplies all trees)."""
         domain = self.domain
         dom_ll = Polygon(self.proj.inv_pts(np.asarray(domain.convex_hull.exterior.coords)))
         try:
-            provider = lidar_provider_for(dom_ll)
+            providers = lidar_providers_for(dom_ll)
         except Exception as ex:
             self.warnings.append(f"LiDAR coverage lookup failed: {ex}")
             return None
-        if provider is None:
+        if not providers:
             return None
-        self.p("objects", 0.02, f"Measuring buildings and trees from LiDAR ({provider.name})")
-        try:
-            lb, trees = R3.lidar_buildings_and_trees(
-                provider, domain, self.proj, progress=lambda f: self.p("objects", 0.02 + 0.08 * f,
-                                                                       "Measuring buildings and trees from LiDAR"))
-        except BuildCancelled:
-            raise
-        except Exception as ex:
-            self.warnings.append(f"LiDAR skipped: {ex}")
-            return None
-        self.stats["lidar"] = provider.name
-        self.stats["lidar_buildings"] = len(lb)
-        if opt.buildings and lb and feats is not None:
+        self.p("objects", 0.02, "Measuring buildings and trees from LiDAR")
+        existing, measured = [], {}
+        if feats is not None:
             w, s, e, n = dom_ll.bounds
             near = [b for b in feats.buildings if b.polygon.bounds[2] >= w and b.polygon.bounds[0] <= e
                     and b.polygon.bounds[3] >= s and b.polygon.bounds[1] <= n]
             existing = [(Polygon(self.proj.fwd_pts(np.asarray(b.polygon.exterior.coords))), b) for b in near]
             existing = [(p if p.is_valid else p.buffer(0), b) for p, b in existing]
+            existing = [(p, b) for p, b in existing if p.geom_type == "Polygon" and not p.is_empty]
+        try:
+            lb, trees, covered, used = R3.lidar_buildings_and_trees(
+                providers, domain, self.proj, progress=lambda f: self.p("objects", 0.02 + 0.08 * f,
+                                                                        "Measuring buildings and trees from LiDAR"),
+                footprints=[p for p, _ in existing], measured=measured)
+        except BuildCancelled:
+            raise
+        except Exception as ex:
+            self.warnings.append(f"LiDAR skipped: {ex}")
+            return None
+        if not used:
+            return None
+        names = ", ".join(sorted(used, key=lambda n: -used[n]))
+        self.stats["lidar"] = names
+        self.stats["lidar_buildings"] = len(lb)
+        for i, (h, roof) in measured.items():  # every mapped building: its measured height
+            b = existing[i][1]
+            if not b.height or b.height < 3.0:  # a mapped height / levels count beats a guess
+                b.height = h
+            if roof and not b.roof_shape:
+                b.roof_shape, b.roof_height = "gabled", roof
+        self.stats["buildings_measured"] = len(measured)
+        if opt.buildings and lb and feats is not None:
             added = R3.apply_lidar_buildings(existing, lb)
             for poly, h, roof in added:
                 ll = Polygon(self.proj.inv_pts(np.asarray(poly.exterior.coords)))
                 feats.buildings.append(Building(ll, h, None, kind="yes", roof_shape="gabled" if roof else "flat",
                                                 roof_height=roof or None))
             self.stats["buildings_added_lidar"] = len(added)
-        self.stats["trees_source"] = provider.name
-        return trees
+        self.stats["trees_source"] = names
+        return trees, covered
 
     def _objects(self, feats, opt):
         net, model, domain = self.net, self.model, self.domain
@@ -511,13 +526,27 @@ class Builder:
                 excl = unary_union([excl] + [p.buffer(1.5) for p in b_polys_enu])
             sat_p = sat_k = None
             extra = None
-            if real_trees is None and opt.real_3d and not self.offline:  # worldwide: canopy height map
+            covered = None
+            if real_trees is not None:
+                real_trees, covered = real_trees
+            rest = domain if covered is None else domain.difference(covered.buffer(1.0))
+            if opt.real_3d and not self.offline and rest.area > 0.02 * domain.area:
+                # worldwide canopy height map wherever no local survey measured the trees
                 self.p("objects", 0.61, "Reading the global tree canopy height map")
                 try:
                     # the corridor itself (not its hull): long winding routes read far less
-                    dom_ll = shapely.transform(domain.buffer(0), lambda c: self.proj.inv_pts(c))
-                    real_trees = R3.canopy_map_trees(dom_ll, self.proj, exclude=excl)
-                    self.stats["trees_source"] = "canopy height map (Meta & WRI, CC BY 4.0)"
+                    dom_ll = shapely.transform(rest.buffer(0), lambda c: self.proj.inv_pts(c))
+                    cm = R3.canopy_map_trees(dom_ll, self.proj, exclude=excl)
+                    if covered is not None and len(cm[0]):
+                        out = shapely.contains_xy(covered, cm[0][:, 0], cm[0][:, 1])
+                        cm = tuple(a[~out] for a in cm)
+                    cm_src = "canopy height map (Meta & WRI, CC BY 4.0)"
+                    if real_trees is None:
+                        real_trees = cm
+                        self.stats["trees_source"] = cm_src
+                    elif len(cm[0]):
+                        real_trees = tuple(np.concatenate([a, b]) for a, b in zip(real_trees, cm))
+                        self.stats["trees_source"] += " + " + cm_src
                 except BuildCancelled:
                     raise
                 except Exception as ex:
