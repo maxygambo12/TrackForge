@@ -102,6 +102,24 @@ def canopy_map_trees(area_ll, proj, exclude=None, progress=None):
 
 # ----------------------------------------------------------------------------- LiDAR
 
+def _smooth_fill(v, have, sigma=1.0):
+    """Gaps in a sparse ground grid filled smoothly (normalised Gaussian convolution, widening
+    until every cell is reached) rather than by copying the nearest cell, which leaves steps
+    on slopes. The known cells are smoothed by sigma too (laser ground is noisy per cell)."""
+    out = np.full(v.shape, np.nan)
+    w = have.astype(float)
+    vv = np.where(have, v, 0.0)
+    for sg in (sigma, 2.5 * sigma, 6 * sigma, 15 * sigma):
+        den = ndi.gaussian_filter(w, sg)
+        fill = np.isnan(out) & (den > 0.02)
+        out[fill] = (ndi.gaussian_filter(vv, sg)[fill] / den[fill])
+        if not np.isnan(out).any():
+            return out
+    miss = np.isnan(out)
+    idx = ndi.distance_transform_edt(miss, return_distances=False, return_indices=True)
+    return out[tuple(idx)]
+
+
 def _grids(xy, z, cls, nr, x0, y0, nx, ny):
     """1 m rasters: ground (filled), surface (non-ground max), point and multi-return counts,
     labelled building / vegetation counts."""
@@ -112,15 +130,11 @@ def _grids(xy, z, cls, nr, x0, y0, nx, ny):
     flat = iy * nx + ix
     size = nx * ny
     g = cls == 2
-    ground = np.full(size, np.inf)
-    np.minimum.at(ground, flat[g], z[g])
-    ground = ground.reshape(ny, nx)
-    have = np.isfinite(ground)
-    if not have.any():
+    gs = np.bincount(flat[g], weights=z[g], minlength=size).reshape(ny, nx)
+    gn = np.bincount(flat[g], minlength=size).reshape(ny, nx).astype(float)
+    if not (gn > 0).any():
         return None
-    idx = ndi.distance_transform_edt(~have, return_distances=False, return_indices=True)
-    ground = ground[tuple(idx)]  # fill gaps with the nearest ground
-    ground = ndi.median_filter(ground, size=3)
+    ground = _smooth_fill(np.where(gn > 0, gs / np.maximum(gn, 1), 0.0), gn > 0)
     above = (cls != 2) & (cls != 7)
     surf = np.full(size, -np.inf)
     np.maximum.at(surf, flat[above], z[above])
@@ -236,10 +250,8 @@ def _raster_grids(surf, ground):
     have = np.isfinite(ground)
     if have.sum() < 0.02 * have.size:
         return None
-    if not have.all():  # terrain models leave holes under buildings and water: nearest ground
-        idx = ndi.distance_transform_edt(~have, return_distances=False, return_indices=True)
-        ground = ground[tuple(idx)]
-    ground = ndi.median_filter(ground.astype(float), size=3)
+    # terrain models leave holes under buildings and water: fill them smoothly
+    ground = _smooth_fill(np.where(have, ground, 0.0).astype(float), have, sigma=0.7)
     ok = np.isfinite(surf)
     s = np.where(ok, surf, -np.inf)
     zeros = np.zeros(surf.shape, np.int64)
@@ -247,15 +259,16 @@ def _raster_grids(surf, ground):
 
 
 def _tile_grids(provider, area_ll, proj, x0, y0, nx, ny):
-    """(grids for _classify, share of the tile with data) from one provider, or None."""
+    """(grids for _classify, share of the tile with data, raster?, mask of cells with data)
+    from one provider, or None."""
     if hasattr(provider, "grids"):  # surface / terrain rasters
         yy, xx = np.mgrid[0:ny, 0:nx]
         g = provider.grids(x0 + (xx + 0.5) * CELL, y0 + (yy + 0.5) * CELL, proj)
         if g is None:
             return None
-        share = float(np.isfinite(g[0]).mean())
+        have = np.isfinite(g[0]) | np.isfinite(g[1])
         out = _raster_grids(*g)
-        return (out, share, True) if out is not None else None
+        return (out, float(np.isfinite(g[0]).mean()), True, have) if out is not None else None
     xyz, cls, nr = provider.points(area_ll)
     if len(xyz) < 100:
         return None
@@ -264,8 +277,12 @@ def _tile_grids(provider, area_ll, proj, x0, y0, nx, ny):
     g = _grids(np.column_stack([e, n]), xyz[:, 2], cls, nr, x0, y0, nx, ny)
     if g is None:
         return None
-    hit = ndi.maximum_filter((g[2] > 0).astype(np.uint8), size=7) > 0  # cells near a return
-    return g, float(hit.mean()), False
+    ix = np.floor((e - x0) / CELL).astype(np.int64)
+    iy = np.floor((n - y0) / CELL).astype(np.int64)
+    ok = (ix >= 0) & (iy >= 0) & (ix < nx) & (iy < ny)
+    cnt = np.bincount(iy[ok] * nx + ix[ok], minlength=nx * ny).reshape(ny, nx)
+    hit = ndi.maximum_filter((cnt > 0).astype(np.uint8), size=7) > 0  # cells near any return
+    return g, float(hit.mean()), False, hit
 
 
 def _measure_footprints(footprints, idx, hag, x0, y0, out):
@@ -292,6 +309,129 @@ def _measure_footprints(footprints, idx, hag, x0, y0, out):
         out[i] = (top, roof)
 
 
+def tiles_over(domain):
+    """Tile origins (x, y) covering domain, snapped to multiples of TILE so every pass (ground,
+    buildings and trees) asks the providers for the same windows and shares their caches."""
+    minx, miny, maxx, maxy = domain.bounds
+    xs = np.arange(np.floor(minx / TILE) * TILE, maxx, TILE)
+    ys = np.arange(np.floor(miny / TILE) * TILE, maxy, TILE)
+    return [(float(x), float(y)) for y in ys for x in xs if domain.intersects(shapely.box(x, y, x + TILE, y + TILE))]
+
+
+GROUND_CELL = 2.0  # m: stored laser ground (the terrain mesh is >= 2.5 m apart)
+FEATHER = 30.0  # m over which laser ground fades into the coarse elevation at coverage edges
+
+
+class LidarHeightmap:
+    """A heightmap that answers with laser-measured bare ground wherever a survey covers the
+    point and with the coarse worldwide elevation elsewhere, faded over FEATHER metres where
+    coverage ends. Each survey's vertical datum is matched to the coarse data by its median
+    difference, so heights stay continuous across coverage edges and between countries."""
+
+    def __init__(self, base, proj, tiles, used=None):
+        self.base, self.proj, self.tiles = base, proj, tiles  # {(tx, ty): (ground, weight)}
+        self.mosaic = getattr(base, "mosaic", None)
+        self.used = used or {}
+
+    def lidar_fraction(self, lon, lat):
+        e, n = self.proj.fwd(np.asarray(lon, float), np.asarray(lat, float))
+        return self._sample(np.atleast_1d(e), np.atleast_1d(n))[1]
+
+    def _sample(self, e, n):
+        g = np.zeros(len(e))
+        w = np.zeros(len(e))
+        tx = np.floor(e / TILE) * TILE
+        ty = np.floor(n / TILE) * TILE
+        keys = np.unique(np.column_stack([tx, ty]), axis=0) if len(e) else []
+        for kx, ky in keys:
+            t = self.tiles.get((float(kx), float(ky)))
+            if t is None:
+                continue
+            ground, weight = t
+            m = (tx == kx) & (ty == ky)
+            x0, y0 = kx - MARGIN, ky - MARGIN
+            cols = (e[m] - x0) / GROUND_CELL - 0.5
+            rows = (n[m] - y0) / GROUND_CELL - 0.5
+            g[m] = ndi.map_coordinates(ground, [rows, cols], order=1, mode="nearest")
+            w[m] = ndi.map_coordinates(weight, [rows, cols], order=1, mode="nearest")
+        return g, np.clip(w, 0.0, 1.0)
+
+    def sample(self, lon, lat):
+        lon = np.asarray(lon, float)
+        lat = np.asarray(lat, float)
+        h = np.asarray(self.base.sample(lon, lat), float)
+        if not self.tiles:
+            return h
+        e, n = self.proj.fwd(lon.ravel(), lat.ravel())
+        g, w = self._sample(np.asarray(e), np.asarray(n))
+        return (h.ravel() * (1 - w) + g * w).reshape(h.shape)
+
+
+def lidar_ground(providers, domain, proj, base, progress=None, min_share=0.5):
+    """LidarHeightmap over domain: laser bare ground from the first provider with data in each
+    tile, datum-matched to `base` (the coarse heightmap) and feathered at coverage edges."""
+    if not isinstance(providers, (list, tuple)):
+        providers = [providers]
+    tiles = tiles_over(domain)
+    got, fails, diffs = {}, {}, {}
+    nx = ny = int((TILE + 2 * MARGIN) / CELL)
+    for k, (tx, ty) in enumerate(tiles):
+        x0, y0 = tx - MARGIN, ty - MARGIN
+        ring = np.array([[x0, y0], [x0 + nx * CELL, y0], [x0 + nx * CELL, y0 + ny * CELL], [x0, y0 + ny * CELL]])
+        area_ll = shapely.Polygon(np.column_stack(proj.inv(ring[:, 0], ring[:, 1])))
+        for prov in providers:
+            if fails.get(prov.name, 0) >= 2:
+                continue
+            try:
+                if not prov.covers(area_ll):
+                    continue
+                r = _tile_grids(prov, area_ll, proj, x0, y0, nx, ny)
+            except (IOError, OSError):
+                fails[prov.name] = fails.get(prov.name, 0) + 1
+                continue
+            if r is not None and r[1] >= min_share:
+                valid = ndi.maximum_filter(r[3].astype(np.uint8), size=7) > 0
+                got[(tx, ty)] = (prov.name, r[0][0].astype(np.float32), valid)
+                break
+        if progress:
+            progress((k + 1) / len(tiles))
+    if not got:
+        return LidarHeightmap(base, proj, {})
+    # datum: median of (coarse - laser) per provider over a sample of valid cells
+    rng = np.random.default_rng(0)
+    for (tx, ty), (name, ground, valid) in got.items():
+        rr, cc = np.nonzero(valid[::8, ::8])
+        if not len(rr):
+            continue
+        pick = rng.choice(len(rr), min(400, len(rr)), replace=False)
+        rr, cc = rr[pick] * 8, cc[pick] * 8
+        lon, lat = proj.inv(tx - MARGIN + (cc + 0.5) * CELL, ty - MARGIN + (rr + 0.5) * CELL)
+        diffs.setdefault(name, []).append(np.asarray(base.sample(lon, lat)) - ground[rr, cc])
+    offset = {n: float(np.median(np.concatenate(d))) for n, d in diffs.items()}
+    out, used = {}, {}
+    step = int(round(GROUND_CELL / CELL))
+    for (tx, ty), (name, ground, valid) in got.items():
+        # cells in margins over tiles without laser data don't count: fade inside this tile
+        x0, y0 = tx - MARGIN, ty - MARGIN
+        ok = valid.copy()
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                if (dx or dy) and (tx + dx * TILE, ty + dy * TILE) not in got:
+                    c0 = int(max(0, (tx + dx * TILE - x0) / CELL)); c1 = int(min(nx, (tx + (dx + 1) * TILE - x0) / CELL))
+                    r0 = int(max(0, (ty + dy * TILE - y0) / CELL)); r1 = int(min(ny, (ty + (dy + 1) * TILE - y0) / CELL))
+                    if c1 > c0 and r1 > r0:
+                        ok[r0:r1, c0:c1] = False
+        dist = ndi.distance_transform_edt(ok) * CELL
+        weight = np.clip((dist - 2.0) / FEATHER, 0.0, 1.0)
+        g = ground + offset.get(name, 0.0)
+        # block mean to GROUND_CELL (cell centres line up with GROUND_CELL / 2 offsets)
+        g2 = g[: ny - ny % step, : nx - nx % step].reshape(ny // step, step, nx // step, step).mean((1, 3))
+        w2 = weight[: ny - ny % step, : nx - nx % step].reshape(ny // step, step, nx // step, step).mean((1, 3))
+        out[(tx, ty)] = (g2.astype(np.float32), w2.astype(np.float32))
+        used[name] = used.get(name, 0) + 1
+    return LidarHeightmap(base, proj, out, used)
+
+
 def lidar_buildings_and_trees(providers, domain, proj, progress=None, min_share=0.5, footprints=None,
                               measured=None):
     """Buildings [(poly ENU, height, roof height)], trees (P, H, W), the part of domain that was
@@ -303,9 +443,7 @@ def lidar_buildings_and_trees(providers, domain, proj, progress=None, min_share=
         providers = [providers]
     footprints = footprints or []
     ftree = shapely.STRtree(footprints) if footprints else None
-    minx, miny, maxx, maxy = domain.bounds
-    tiles = [(x, y) for y in np.arange(miny, maxy, TILE) for x in np.arange(minx, maxx, TILE)
-             if domain.intersects(shapely.box(x, y, x + TILE, y + TILE))]
+    tiles = tiles_over(domain)
     buildings, tp, th, tw, cores, used = [], [], [], [], [], {}
     errors, fails = [], {}
     for k, (tx, ty) in enumerate(tiles):

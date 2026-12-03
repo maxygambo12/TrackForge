@@ -61,6 +61,8 @@ class BuildOptions:
     side_roads: bool = True  # road mode: also model every road inside the corridor
     fill_buildings: bool = True  # add Overture (ML) footprints where OSM has no building
     real_3d: bool = True  # measured buildings / trees: local LiDAR, else the worldwide canopy map
+    lidar_terrain: bool = True  # laser-measured ground (1 m) for roads and terrain where published
+    water: bool = True  # lakes, ponds and rivers as water surfaces
     bridges: bool = True
     street_furniture: bool = True  # traffic lights, signs, lamps, zebra crossings
 
@@ -111,8 +113,19 @@ class Builder:
         self.scene = Scene()
         self.stats: dict = {}
         self.warnings: list[str] = []
+        self._eta_start: dict = {}
+        self.water: list = []
 
     # ------------------------------------------------------------------ helpers
+    def eta(self, label, f):
+        """label + ' (about N min left)' for a long download loop at fraction f."""
+        now = time.time()
+        start = self._eta_start.setdefault(label, now)
+        if f <= 0.02 or now - start < 20:
+            return label
+        left = (now - start) * (1 - f) / f
+        return f"{label} ({f * 100:.0f}%, about {max(1, round(left / 60))} min left)"
+
     def p(self, step, frac, msg=""):
         if self.cancelled():
             raise BuildCancelled()
@@ -177,7 +190,7 @@ class Builder:
         ways = [] if self.offline else roads_in_bbox(
             bbox, max_tiles=400, tile_filter=lambda w, s, e, n: dom_ll_prep.intersects(box(w, s, e, n)))
         feats = None
-        if (opt.buildings or opt.trees or opt.street_furniture or opt.walls) and not self.offline:
+        if (opt.buildings or opt.trees or opt.street_furniture or opt.walls or opt.water) and not self.offline:
             self.p("osm", 0.6, "Downloading buildings, vegetation and barriers")
             try:
                 feats = fetch_features(bbox)
@@ -199,6 +212,8 @@ class Builder:
         self.p("elevation", 0.0, "Downloading terrain tiles")
         hm = FlatHeightmap() if self.offline else load_heightmap(
             bbox, progress=lambda f: self.p("elevation", 0.1 + 0.6 * f, "Downloading terrain tiles"))
+        if opt.lidar_terrain and not self.offline:
+            hm = self._lidar_terrain(hm, domain)
         self.p("elevation", 0.8, "Building road centerlines")
         if req.mode == "road":
             if opt.side_roads:
@@ -211,13 +226,17 @@ class Builder:
             net = area_mode(req.polygon, ways, self.proj, hm, structures=opt.bridges)
             domain = unary_union([domain, G_road_band(net, 25.0)])
         self.net, self.domain = net, domain
-        self.p("elevation", 1.0, f"Elevation zoom {hm.mosaic.zoom}")
+        self.p("elevation", 1.0, f"Elevation zoom {hm.mosaic.zoom}"
+               + (" + LiDAR ground" if getattr(hm, "tiles", None) else ""))
 
         def natural(xy):
             lon, lat = self.proj.inv(xy[:, 0], xy[:, 1])
             return hm.sample(lon, lat)
 
         samples = road_samples(net)
+        self.water = []
+        if opt.water and feats is not None and feats.water:
+            natural = self._water(feats, natural, net, domain)
         model = G.TerrainModel(natural, samples)
         self.model = model
 
@@ -257,6 +276,15 @@ class Builder:
             self.terrain_materials.append("terrain_grass")
             self.add_mesh("1GRASS_terrain", "terrain_grass", tpos, tpos[:, :2] / 16.0, ttri, tnrm, cast_shadows=False)
         self.sat = sat
+        if self.water:
+            from . import water as W
+            wmb = MeshBuilder()
+            W.water_mesh(self.water, wmb)
+            if not wmb.empty():
+                self.material("water", "water.dds", TX.water(), ksAmbient=0.35, ksDiffuse=0.3,
+                              ksSpecular=0.9, ksSpecularEXP=80.0)
+                pos, uv, nrm, idx = wmb.arrays()
+                self.add_mesh("water_surface", "water", pos, uv, idx, nrm, cast_shadows=False)
         self.stats["terrain_vertices"] = int(len(tpos))
         self.stats["terrain_triangles"] = int(len(ttri))
         self.p("terrain", 1.0, f"{len(ttri):,} terrain triangles")
@@ -382,6 +410,51 @@ class Builder:
                 self.add_mesh(f"1GRASS_terrain_t{k}", name, p, u, t, n, cast_shadows=False)
                 k += 1
 
+    def _water(self, feats, natural, net, domain):
+        """Water bodies (self.water) and the ground function with their beds carved."""
+        from . import water as W
+        polys = []
+        for g in feats.water:
+            if isinstance(g, tuple):  # river centre line + width
+                line, width = g
+                ln = LineString(self.proj.fwd_pts(np.asarray(line.coords)))
+                polys.append(ln.buffer(width / 2, cap_style="flat"))
+            else:
+                p = Polygon(self.proj.fwd_pts(np.asarray(g.exterior.coords)),
+                            [self.proj.fwd_pts(np.asarray(r.coords)) for r in g.interiors])
+                polys.append(p if p.is_valid else p.buffer(0))
+        try:
+            self.water = W.water_bodies(polys, natural, keep_out=G_road_band(net, G.SHOULDER + 3.0), domain=domain)
+        except Exception as ex:
+            self.warnings.append(f"Water skipped: {ex}")
+            self.water = []
+        self.stats["water_bodies"] = len(self.water)
+        return W.carve(natural, self.water)
+
+    def _lidar_terrain(self, hm, domain):
+        """The heightmap with laser-measured bare ground wherever a survey covers the selection."""
+        area = domain.buffer(60)
+        dom_ll = Polygon(self.proj.inv_pts(np.asarray(area.convex_hull.exterior.coords)))
+        try:
+            providers = lidar_providers_for(dom_ll)
+        except Exception as ex:
+            self.warnings.append(f"LiDAR coverage lookup failed: {ex}")
+            return hm
+        if not providers:
+            return hm
+        try:
+            lhm = R3.lidar_ground(providers, area, self.proj, hm, progress=lambda f: self.p(
+                "elevation", 0.7 + 0.1 * f, self.eta("Reading laser-measured ground (LiDAR)", f)))
+        except BuildCancelled:
+            raise
+        except Exception as ex:
+            self.warnings.append(f"LiDAR ground skipped: {ex}")
+            return hm
+        if not lhm.tiles:
+            return hm
+        self.stats["terrain_source"] = ", ".join(sorted(lhm.used, key=lambda n: -lhm.used[n])) + " (1 m LiDAR ground)"
+        return lhm
+
     def _real_3d(self, feats, opt):
         """Local LiDAR / national height grids wherever a country publishes them: give mapped
         buildings their measured height and roof, add the buildings no map has, and return
@@ -407,8 +480,8 @@ class Builder:
             existing = [(p, b) for p, b in existing if p.geom_type == "Polygon" and not p.is_empty]
         try:
             lb, trees, covered, used = R3.lidar_buildings_and_trees(
-                providers, domain, self.proj, progress=lambda f: self.p("objects", 0.02 + 0.08 * f,
-                                                                        "Measuring buildings and trees from LiDAR"),
+                providers, domain, self.proj, progress=lambda f: self.p(
+                    "objects", 0.02 + 0.08 * f, self.eta("Measuring buildings and trees from LiDAR", f)),
                 footprints=[p for p, _ in existing], measured=measured)
         except BuildCancelled:
             raise
@@ -592,12 +665,15 @@ class Builder:
                     items.append((float(x), float(y), kind, tags))
             # US-style signs where limits are in mph on the American side of the Atlantic
             us = net.main.speed_unit == "mph" and float(self.proj.inv_pts(net.main.xy[:1])[0][0]) < -30
-            fm, counts, atlas = build_furniture(net, model, items, us_style=us)
+            lamps = []
+            fm, counts, atlas = build_furniture(net, model, items, us_style=us, lamps_out=lamps)
+            self.lamps = lamps
             mats = {"poles": ("street_metal", "metal.dds", F.tex_metal(), False),
                     "lamps": ("street_metal", "metal.dds", F.tex_metal(), False),
                     "heads": ("signal_head", "signal_head.dds", F.tex_signal_head(), False),
                     "signs": ("road_signs", "road_signs.dds", atlas, True),
-                    "zebra": ("zebra_paint", "zebra.dds", F.tex_white(), False)}
+                    "zebra": ("zebra_paint", "zebra.dds", F.tex_white(), False),
+                    "lamp_glow": ("street_lamp_glow", "lamp_glow.dds", F.tex_lamp_glow(), False)}
             for key, mb in fm.items():
                 if mb.empty():
                     continue
@@ -606,7 +682,7 @@ class Builder:
                 pos, uv, nrm, idx = mb.arrays()
                 name = "1WALL_poles" if key == "poles" else f"street_{key}"
                 group = "main" if key == "zebra" else "objects"
-                self.add_mesh(name, mat, pos, uv, idx, nrm, group=group, cast_shadows=key != "zebra")
+                self.add_mesh(name, mat, pos, uv, idx, nrm, group=group, cast_shadows=key not in ("zebra", "lamp_glow"))
             self.stats.update(counts)
         self.p("objects", 0.9, f"{n_b} buildings, {n_t} trees")
 
@@ -721,11 +797,18 @@ class Builder:
         req, net = self.req, self.net
         ln = net.main
         self.p("package", 0.05, "AI line")
-        # AI line on the main road, ~2 m spacing, at the surface
+        # AI racing line on the main road (minimum curvature inside the road), every 2 m
+        edge = ln.hw + G.SHOULDER * 0.5
+        s_rl, off, rl = PK.racing_line(ln.xy, ln.hw, ln.closed)
+        s_c = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(ln.xy, axis=0).T))])
+        h_rl = np.interp(s_rl, s_c, ln.h + ln.lift)  # the main road's own height (not an overpass)
+        e_rl = np.interp(s_rl, s_c, edge)
+        rl_pts = enu_to_ac(np.column_stack([rl, h_rl])) - np.array([0, self.base, 0])
+        # AC: side_left / side_right = room from the line to each road edge (off > 0 = left)
+        PK.write_fast_lane(track_dir / "ai" / "fast_lane.ai", rl_pts, e_rl - off, e_rl + off, ln.closed)
+        self.stats["ai_line_max_offset_m"] = round(float(np.abs(off).max()), 1)
         xy, h = ln.xy, ln.h + ln.lift
         pts = enu_to_ac(np.column_stack([xy, h])) - np.array([0, self.base, 0])
-        side = ln.hw + G.SHOULDER * 0.5
-        PK.write_fast_lane(track_dir / "ai" / "fast_lane.ai", pts, side, side, ln.closed)
 
         self.p("package", 0.25, "Data files")
         (track_dir / "data" / "surfaces.ini").write_text(PK.SURFACES_INI)
@@ -760,7 +843,14 @@ class Builder:
         self.p("package", 0.8, "CSP config")
         occl = [m for m in self.scene.materials
                 if m.startswith(("road_", "wall_", "bldg_", "roof_"))]
-        (track_dir / "extension" / "ext_config.ini").write_text(PK.ext_config_ini(self.terrain_materials, occl))
+        lamps = getattr(self, "lamps", [])
+        lamps_ac = []
+        if lamps:
+            L = np.asarray(lamps, float)
+            lamps_ac = (enu_to_ac(L) - np.array([0, self.base, 0])).tolist()
+        self.stats["street_lights"] = len(lamps_ac)
+        (track_dir / "extension" / "ext_config.ini").write_text(PK.ext_config_ini(
+            self.terrain_materials, occl, lamps_ac, "street_lamp_glow" if lamps_ac else None))
         (track_dir / TRACKFORGE_MARKER).write_text(json.dumps({
             "generator": "TrackForge", "track_id": req.track_id, "name": req.name,
             "built": time.strftime("%Y-%m-%d %H:%M:%S"),

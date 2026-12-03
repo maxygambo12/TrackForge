@@ -11,6 +11,8 @@ const OPTION_LABELS: { key: keyof Options; label: string; hint: string }[] = [
   { key: "fill_buildings", label: "Fill in missing buildings", hint: "Satellite-detected footprints where OSM has none" },
   { key: "bridges", label: "Bridges & tunnels", hint: "Decks, pillars and parapets; tunnels through hills" },
   { key: "street_furniture", label: "Traffic lights & signs", hint: "Signals, stop signs, lamps, zebra crossings" },
+  { key: "water", label: "Water", hint: "Lakes, ponds and rivers from OpenStreetMap as water surfaces" },
+  { key: "lidar_terrain", label: "LiDAR ground", hint: "1 m laser-measured terrain and road heights where a country publishes it (US, NL, England, France, ...)" },
   { key: "real_3d", label: "Real 3D (LiDAR / canopy map)", hint: "Measured buildings and trees: LiDAR where published, global canopy heights elsewhere" },
   { key: "trees", label: "Trees", hint: "Real treetops where measured; forests and parks otherwise" },
   { key: "satellite", label: "Satellite ground texture", hint: "Draped over the terrain" },

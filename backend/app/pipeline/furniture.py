@@ -182,6 +182,12 @@ def tex_white() -> Image.Image:
     return _rgb((232, 232, 228), _noise(64, 64, 22, (1, 4), (0.6, 0.4)), 18)
 
 
+def tex_lamp_glow() -> Image.Image:
+    """Warm white street-lamp lens."""
+    from .textures import _noise, _rgb
+    return _rgb((255, 236, 200), _noise(32, 32, 23, (1, 4), (0.6, 0.4)), 8)
+
+
 # ------------------------------------------------------------------ geometry helpers
 
 def _box(mb: MeshBuilder, c, along, size, z0, z1):
@@ -238,12 +244,12 @@ class _RoadIndex:
 
 # ------------------------------------------------------------------ main
 
-def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_style: bool = False):
+def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_style: bool = False, lamps_out=None):
     """items: [(x, y, kind, tags)] in ENU. Returns ({material: MeshBuilder}, counts, sign atlas
     image): the atlas holds a face for every speed limit used."""
-    meshes = {k: MeshBuilder() for k in ("poles", "heads", "signs", "zebra", "lamps")}
+    meshes = {k: MeshBuilder() for k in ("poles", "heads", "signs", "zebra", "lamps", "lamp_glow")}
     counts = {"traffic_signals": 0, "signs": 0, "street_lamps": 0, "crossings": 0, "bus_stops": 0,
-              "speed_signs": 0}
+              "speed_signs": 0, "stop_lines": 0}
     if not net.lines:
         return meshes, counts, tex_signs((), us_style)
     roads = _RoadIndex(net)
@@ -319,6 +325,22 @@ def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_styl
             u0 = {"stop": 0, "give_way": 1, "bus_stop": 2}[kind] / n_slots
             _card(meshes["signs"], q + face * 0.09, face, 0.75, 0.75, g + 1.85, u0, u0 + 1 / n_slots)
             counts["bus_stops" if kind == "bus_stop" else "signs"] += 1
+            if kind != "bus_stop" and d < hw + 1:  # the node sits on the road: paint the line
+                travel = -face
+                right = np.array([travel[1], -travel[0]])
+                z = rh + 0.012
+                if kind == "stop":  # solid bar across the approaching lane(s)
+                    segs = [(0.15, hw - 0.3)]
+                    depth = 0.4
+                else:  # give way: a dashed line
+                    segs = [(k, min(k + 0.5, hw - 0.3)) for k in np.arange(0.15, hw - 0.5, 1.0)]
+                    depth = 0.3
+                for a0, a1 in segs:
+                    a, b = rp + right * a0, rp + right * a1
+                    _quad(meshes["zebra"], [*(a - travel * depth / 2), z], [*(b - travel * depth / 2), z],
+                          [*(b + travel * depth / 2), z], [*(a + travel * depth / 2), z], [0, 0, 1],
+                          u_len=1.0, v_len=1.0)
+                counts["stop_lines"] += 1
         elif kind == "street_lamp":
             lamp_pts.append(p if d > hw + 1 else rp + nrm * np.sign(np.dot(p - rp, nrm) or 1) * edge)
         elif kind == "crossing" and tags.get("crossing") not in ("unmarked", "no") and d < hw + 1:
@@ -358,6 +380,9 @@ def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_styl
         to_road = to_road / max(np.linalg.norm(to_road), 1e-9)
         arm_c = q + to_road * 0.8
         _box(meshes["lamps"], arm_c, to_road, (1.6, 0.1), g + 7.8, g + 7.92)
-        _box(meshes["lamps"], q + to_road * 1.5, to_road, (0.6, 0.25), g + 7.6, g + 7.8)
+        _box(meshes["lamps"], q + to_road * 1.5, to_road, (0.6, 0.25), g + 7.7, g + 7.8)
+        _box(meshes["lamp_glow"], q + to_road * 1.5, to_road, (0.56, 0.21), g + 7.6, g + 7.7)  # the lens
+        if lamps_out is not None:  # light source just under the lens, shining down
+            lamps_out.append((float(q[0] + to_road[0] * 1.5), float(q[1] + to_road[1] * 1.5), float(g + 7.55)))
         counts["street_lamps"] += 1
     return meshes, counts, tex_signs(values, us_style)

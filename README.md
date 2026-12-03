@@ -66,13 +66,25 @@ Restart `start.bat` after editing `.env`; Vite reads it only at startup. The Map
    - **Buildings:** real OSM footprints and `building:part` sections at their tagged heights (`height`, `building:levels`, `min_height`, `roof:shape`, `roof:height`). Houses get gabled or hipped roofs, and facades match the building type. With satellite imagery, every roof is textured with its actual roof from the photo.
    - **Fill in missing buildings** (on by default): adds footprints from [Overture Maps](https://overturemaps.org/). Overture merges OSM with machine-learned footprints detected from satellite imagery (Microsoft and Google building datasets). Only footprints that don't overlap an OSM building are added.
    - **Bridges & tunnels** (on by default): OSM `bridge=*` sections get straight decks between their abutments instead of following the valley floor. A bridge over another road rises to 5.5 m clearance with 7% approach ramps. Each bridge has a concrete deck, parapet walls (with collision) and pillars down to the ground, and the terrain stays below the deck. `tunnel=*` sections run straight between portals, inside walls with a ceiling.
-   - **Traffic lights & signs** (on by default): OSM traffic signals (one pole and head per direction, facing approaching traffic), stop, give-way and bus-stop signs, street lamps (plus automatic lamps every 35 m on roads tagged `lit=yes`) and zebra crossings painted across the road. Poles have collision.
+   - **Traffic lights & signs** (on by default): OSM traffic signals (one pole and head per direction, facing approaching traffic), stop, give-way and bus-stop signs, street lamps (plus automatic lamps every 35 m on roads tagged `lit=yes`), zebra crossings, and stop / give-way lines painted across the approaching lane at mapped stop and give-way signs. Poles have collision. Every lamp is also a real light at night (Custom Shaders Patch: a downward spot light under each head and a glowing lens, written to `extension/ext_config.ini`).
    - **Real 3D** (on by default): measured buildings and trees. Where a country publishes airborne LiDAR without an account — the United States (USGS 3DEP point clouds), the Netherlands, England, France, Flanders, North Rhine-Westphalia, Poland, Switzerland, Canada and New Zealand (national surface and terrain height grids) — every mapped building gets its measured height and roof shape (in the US, buildings no map has — often houses under trees — are added too), and every tree is placed at its real treetop with its real height. Everywhere else in the world, trees come from the global 1 m canopy height map (Meta & WRI): real treetops and heights, with the tree cover it shows filled at about one tree per 6 m. Each 600 m tile uses whichever source has data there, so a route crossing a border uses each side's survey and falls back to the canopy map where none exists. Height grids carry no laser-echo information, so in those countries they measure mapped buildings (and keep trees off roofs) but never add buildings — a dense tree crown and a small roof look too alike; Overture's ML footprints fill map gaps there. Only the US point clouds add buildings no map has. Countries that require an account or API key (Denmark, Finland, Sweden, Norway's API, …) are not included. Providers live in `backend/app/services/lidar.py` (point clouds) and `backend/app/services/dsm.py` (height grids).
+   - **LiDAR ground** (on by default): wherever one of the Real 3D countries publishes laser data, the terrain and road heights come from its 1 m bare-ground model instead of the 5–30 m worldwide elevation: real embankments, cuttings, ditches and road gradients. It is matched to the worldwide data's height reference and fades into it over 30 m where coverage ends, and the road-height smoothing still applies, so roads stay smooth.
+   - **Water** (on by default): lakes, ponds, reservoirs and rivers from OpenStreetMap become reflective water surfaces. Ponds and lakes are flat; rivers follow the valley down. The ground inside is lowered under the surface from a few metres in, so banks stay where the map draws them, and water is kept off roads.
    - **Trees**, **satellite ground texture** and **guardrails/walls** (placed where OpenStreetMap maps `barrier=guard_rail|jersey_barrier|concrete_block|wall|retaining_wall`, never on a road's lanes).
 5. **Preview** builds the meshes and opens a three.js 3D viewer. **Build it** runs the whole pipeline, with live progress streamed over SSE, then offers **Install to Assetto Corsa**, **Download .zip** and **3D preview**.
 6. **My maps** lists every build with its status. Each entry has buttons for 3D preview, open folder, zip, rebuild, install/reinstall and delete (delete can also uninstall).
 
 Deep links: `http://localhost:5173/#maps` opens My maps, and `#preview=<track_id>` opens a build's 3D view.
+
+### Downloading ahead of time
+
+The first build of a long route in a LiDAR country downloads a lot (about 8 minutes for 24 km of US road; builds show a time-left estimate). To do that overnight, save the track in TrackForge, then from `backend/`:
+
+```
+python -m app.tools.prefetch <track_id>
+```
+
+It fetches everything the build needs into the caches and prints progress. If it is interrupted, run it again and it carries on. Afterwards, build in TrackForge as usual.
 
 ## Testing in Content Manager
 
@@ -146,9 +158,10 @@ frontend/src/
 - **Junctions:** heights are pinned and covered by flat pads (about 2 cm above the ribbons). Complex interchanges can look rough.
 - **Out-and-back routes:** if a via point sits on a dead-end side road, the route drives in and back out along the same road. The build then contains two overlapping ribbons there. Move the point onto the through road instead.
 - **No pit lane:** pit boxes share the start-grid positions on the road.
-- **AI:** `fast_lane.ai` is generated from the main centerline with a curvature-based speed profile and no spatial grid; AC builds the grid itself. Treat AI quality as experimental, especially on point-to-point roads.
+- **AI:** `fast_lane.ai` is a racing line: the minimum-curvature path inside the road (1 m from each edge; it uses the whole road, including the oncoming lane), starting and finishing on the centre line at the timing gates, with a curvature-based speed profile and no spatial grid (AC builds the grid itself). Treat AI quality as experimental, especially on point-to-point roads.
+- **Night lights need Custom Shaders Patch:** without CSP, lamps are just models.
 - **Grass FX:** the CSP config enables grass FX on the terrain materials with roads as occluders. With satellite imagery, grass may also appear on fields, rooftops and so on visible in the imagery.
-- **Elevation resolution:** AWS Terrain Tiles are roughly 5–30 m per pixel depending on region, so small features are smoothed away.
+- **Elevation resolution:** outside the LiDAR countries, AWS Terrain Tiles are roughly 5–30 m per pixel depending on region, so small features are smoothed away.
 - **Size limits:** selections up to 150 km². Very large areas mean large KN5s and long builds.
 - **Scale is 1:1:** geometry is in metres in a local transverse-Mercator frame with scale factor 1 (route length matches the geodesic distance to 6 decimal places). Use **Driver view** in the 3D preview to judge it from the driver's seat. In Assetto Corsa, a too-wide field of view makes everything look small: set the FOV for your monitor size and distance in Content Manager (Settings → Assetto Corsa → Video, or the in-game FOV app).
 - **Buildings are not photogrammetry:** footprints, heights and roof shapes are real, but facades are procedural. Photorealistic 3D models (for example Google 3D Tiles) can't legally be extracted into a game. Buildings without OSM data are missing.

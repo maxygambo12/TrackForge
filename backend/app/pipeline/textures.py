@@ -156,3 +156,10 @@ def bark() -> Image.Image:
     shade = np.clip(0.75 + 0.5 * (n - 0.5) + 0.25 * (streak - 0.5), 0.35, 1.2)
     col = np.stack([86 * shade, 64 * shade, 44 * shade], -1).clip(0, 255).astype(np.uint8)
     return Image.fromarray(col, "RGB")
+
+
+def water() -> Image.Image:
+    """Dark blue-green water with soft ripples (tiles every 8 m)."""
+    n = _noise(256, 256, 31, (1, 4, 16, 64), (0.2, 0.3, 0.3, 0.2))
+    img = _rgb((38, 62, 70), n, 26)
+    return img.filter(ImageFilter.GaussianBlur(0.8))

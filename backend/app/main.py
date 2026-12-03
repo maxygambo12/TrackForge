@@ -60,6 +60,8 @@ class OptionsModel(BaseModel):
     side_roads: bool = True
     fill_buildings: bool = True
     real_3d: bool = True
+    lidar_terrain: bool = True
+    water: bool = True
     bridges: bool = True
     street_furniture: bool = True
 

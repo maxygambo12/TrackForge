@@ -226,3 +226,49 @@ def test_detached_houses_are_houses_with_proper_walls():
     spec = G.plan_building(fp, "yes", 5.0, None, sparse=True)  # ML height to the ridge: 5 m
     assert spec.roof_shape != "flat" and spec.wall_height >= 2.6
     assert abs(spec.wall_height + spec.roof_height - 5.0) < 1e-6  # total height kept
+
+
+def test_racing_line_cuts_corners_inside_the_road():
+    from app.pipeline.package import racing_line
+
+    # a 90-degree bend of radius 30 m between two straights, road half-width 5 m
+    a = np.linspace(0, np.pi / 2, 60)
+    bend = np.column_stack([100 + 30 * np.sin(a), 30 - 30 * np.cos(a)])
+    xy = np.vstack([np.column_stack([np.linspace(0, 99, 50), np.zeros(50)]), bend,
+                    np.column_stack([np.full(50, 130.0), np.linspace(31, 130, 50)])])
+    hw = np.full(len(xy), 5.0)
+    s, o, P = racing_line(xy, hw, closed=False)
+    assert np.abs(o).max() <= 4.0 + 1e-6  # 1 m margin inside the road
+    assert abs(o[0]) < 1e-6 and abs(o[-1]) < 1e-6  # starts / ends on the centreline (gates)
+    k = int(np.argmin(np.abs(s - (99 + 30 * np.pi / 4))))  # bend apex
+    assert o[k] > 2.5  # the bend turns left: the line hugs the inside (left)
+    j = int(np.argmin(np.abs(s - 60)))
+    assert o[j] < -1.0  # and swings wide (right) on the way in
+
+    def curvature(Q):
+        d = np.diff(Q, axis=0)
+        h = np.unwrap(np.arctan2(d[:, 1], d[:, 0]))
+        return np.abs(np.diff(h)).max() / 2.0
+
+    C = np.column_stack([np.interp(s, *[np.concatenate([[0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))]), xy[:, i]][::1]) for i in (0, 1)])
+    assert curvature(P) < 0.75 * curvature(C)  # a gentler path than the centreline
+
+
+def test_stop_line_across_the_approaching_lane_and_lights_under_lamps():
+    from app.pipeline.furniture import build_furniture
+
+    road = _line(0, 400, kind="main")
+    net = Network([road], road, [])
+    model = G.TerrainModel(lambda xy: np.zeros(len(xy)), road_samples(net))
+    lamps = []
+    items = [(200.0, 0.0, "stop", {"highway": "stop", "direction": "forward"}),
+             (300.0, 9.0, "street_lamp", {})]
+    meshes, counts, _ = build_furniture(net, model, items, lamps_auto=False, lamps_out=lamps)
+    assert counts["stop_lines"] == 1 and counts["street_lamps"] == 1
+    pos = meshes["zebra"].arrays()[0]
+    assert np.abs(pos[:, 0] - 200).max() <= 0.21  # a 0.4 m bar at the node
+    hw = float(road.hw[0])
+    # traffic heading +x (way direction, "forward") keeps right: the bar spans y in [-hw, 0]
+    assert pos[:, 1].max() <= 0.0 and pos[:, 1].min() >= -hw
+    assert len(lamps) == 1 and 7.0 < lamps[0][2] < 8.0  # light just under the lamp head
+    assert not meshes["lamp_glow"].empty()

@@ -79,6 +79,89 @@ VIBRATION_LENGTH=0
 
 # ------------------------------------------------------------------ AI line
 
+def racing_line(xy: np.ndarray, hw: np.ndarray, closed: bool, step: float = 2.0, margin: float = 1.0,
+                span: int = 5, hold: float = 0.02):
+    """Minimum-curvature line inside the road: lateral offsets o (|o| <= hw - margin) from the
+    centreline minimising the bending of the path over `span` points (~10 m), so the line
+    cuts corners and runs straight where the road wiggles. Returns (stations s along the
+    centreline, offsets o, line points), resampled every `step` m.
+    `hold` keeps the line slightly toward the centre where nothing is gained."""
+    from scipy.sparse import coo_matrix
+
+    xy = np.asarray(xy, float)
+    hw = np.asarray(hw, float)
+    if closed:
+        xy, hw = np.vstack([xy, xy[:1]]), np.concatenate([hw, hw[:1]])
+    seg = np.hypot(*np.diff(xy, axis=0).T)
+    s0 = np.concatenate([[0.0], np.cumsum(seg)])
+    L = s0[-1]
+    n = max(3, int(L / step) + 1)
+    s = np.linspace(0, L, n, endpoint=not closed) if closed else np.linspace(0, L, n)
+    C = np.column_stack([np.interp(s, s0, xy[:, 0]), np.interp(s, s0, xy[:, 1])])
+    W = np.interp(s, s0, hw)
+    T = np.gradient(C, axis=0)
+    if closed:
+        T = np.roll(C, -1, 0) - np.roll(C, 1, 0)
+    T /= np.maximum(np.linalg.norm(T, axis=1, keepdims=True), 1e-9)
+    N = np.column_stack([-T[:, 1], T[:, 0]])  # left
+    if n < 2 * span + 3:
+        return s, np.zeros(n), C
+    # residuals: bending P[i-k] - 2 P[i] + P[i+k] over ~10 m (the line's shape) and over one
+    # step (scaled to the same curvature, so no zigzags between), with P = C + o N
+    rows, cols, vals, rhs = [], [], [], []
+    r0 = 0
+    for k, scale in ((span, 1.0), (1, float(span * span))):
+        if closed:
+            idx = np.arange(n)
+            im, ip = (idx - k) % n, (idx + k) % n
+        else:
+            idx = np.arange(k, n - k)
+            im, ip = idx - k, idx + k
+        m = len(idx)
+        for comp in (0, 1):
+            r = r0 + np.arange(m)
+            for j, wgt in ((im, 1.0), (idx, -2.0), (ip, 1.0)):
+                rows.append(r); cols.append(j); vals.append(scale * wgt * N[j, comp])
+            rhs.append(-scale * (C[im, comp] - 2 * C[idx, comp] + C[ip, comp]))
+            r0 += m
+    rows.append(r0 + np.arange(n)); cols.append(np.arange(n)); vals.append(np.full(n, hold)); rhs.append(np.zeros(n))
+    A = coo_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(r0 + n, n)).tocsr()
+    b = np.concatenate(rhs)
+    lim = np.maximum(W - margin, 0.0)
+    if not closed:  # start and finish on the centreline (spawn and timing gates sit there)
+        taper = np.clip(np.minimum(s, L - s) / 40.0, 0.0, 1.0)
+        lim = lim * taper
+    o = _box_lsq(A, b, lim)
+    return s, o, C + o[:, None] * N
+
+
+def _box_lsq(A, b, lim, iters=60):
+    """min ||A o - b|| with |o| <= lim, by active sets: solve the banded normal equations
+    exactly with the bound-hitting offsets pinned at the road edge, pin new violators, free
+    pinned ones whose gradient points back inside, repeat until nothing changes."""
+    from scipy.sparse.linalg import spsolve
+
+    Q = (A.T @ A).tocsr()
+    q = A.T @ b
+    n = len(lim)
+    pin = np.zeros(n, np.int8)  # -1 at -lim, +1 at +lim
+    o = np.zeros(n)
+    for _ in range(iters):
+        free = pin == 0
+        o = np.where(pin != 0, pin * lim, 0.0)
+        if free.any():
+            rhs = q[free] - Q[free][:, ~free] @ o[~free]
+            o[free] = spsolve(Q[free][:, free].tocsc(), rhs)
+        g = Q @ o - q  # gradient of the cost / 2
+        over = free & (np.abs(o) > lim + 1e-9)
+        release = ((pin == 1) & (g > 1e-9)) | ((pin == -1) & (g < -1e-9))
+        if not over.any() and not release.any():
+            break
+        pin[over] = np.sign(o[over]).astype(np.int8)
+        pin[release] = 0
+    return np.clip(o, -lim, lim)
+
+
 def write_fast_lane(path: Path, pts_ac: np.ndarray, side_left: np.ndarray, side_right: np.ndarray, closed: bool):
     """ai/fast_lane.ai (version 7).
 
@@ -218,7 +301,21 @@ def ui_track_json(name, description, country, city, length_m, width_m, pitboxes,
     }, indent=2, ensure_ascii=False)
 
 
-def ext_config_ini(grass_materials: list[str], occluders: list[str]) -> str:
+def lights_ini(lamps_ac, glow_material: str | None) -> str:
+    """Custom Shaders Patch street lights: a downward spot light under every lamp head and a
+    glowing lens. Lights are additive, so in daylight they are invisible against the sun."""
+    out = []
+    if glow_material:
+        out.append("[MATERIAL_ADJUSTMENT_0]\nACTIVE = 1\nDESCRIPTION = street lamp lenses glow\n"
+                   f"MATERIALS = {glow_material}\nKEY_0 = ksEmissive\nVALUE_0 = 6, 5.2, 4\n")
+    for i, (x, y, z) in enumerate(lamps_ac):
+        out.append(f"[LIGHT_{i}]\nPOSITION = {x:.2f}, {y:.2f}, {z:.2f}\nDIRECTION = 0, -1, 0\n"
+                   "SPOT = 140\nSPOT_SHARPNESS = 0.25\nRANGE = 28\nRANGE_GRADIENT_OFFSET = 0.15\n"
+                   "COLOR = 1, 0.82, 0.62, 9\nFADE_AT = 450\nFADE_SMOOTH = 60\nSPECULAR_MULT = 0.6\n")
+    return "\n".join(out)
+
+
+def ext_config_ini(grass_materials: list[str], occluders: list[str], lamps_ac=(), glow_material=None) -> str:
     return (
         "; Minimal Custom Shaders Patch config generated by TrackForge\n"
         "[ABOUT]\nAUTHOR = TrackForge\nVERSION = 1.0\n"
@@ -229,7 +326,8 @@ def ext_config_ini(grass_materials: list[str], occluders: list[str]) -> str:
         "ORIGINAL_GRASS_MATERIALS =\n"
         "MASK_MAIN_THRESHOLD = -1\nMASK_RED_THRESHOLD = 0\nMASK_MIN_LUMINANCE = -1\n\n"
         "[LIGHTING]\nLIT_MULT = 1\nSPECULAR_MULT = 0.5\nCAR_LIGHTS_LIT_MULT = 1\n"
-        "TRACK_AMBIENT_GROUND_MULT = 0.5\n"
+        "TRACK_AMBIENT_GROUND_MULT = 0.5\n\n"
+        + lights_ini(lamps_ac, glow_material)
     )
 
 

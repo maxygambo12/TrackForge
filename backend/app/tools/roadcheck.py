@@ -63,9 +63,16 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("track_id")
     ap.add_argument("--side-roads", action="store_true")
+    ap.add_argument("--no-lidar", action="store_true", help="coarse elevation only")
+    ap.add_argument("--part", type=int, default=1, help="check only the first 1/N of the route")
     a = ap.parse_args(argv)
-    req = BuildRequest.from_dict(load_meta(a.track_id)["request"])
+    d = load_meta(a.track_id)["request"]
+    if a.part > 1 and d.get("path"):
+        d = dict(d, path=d["path"][:max(8, len(d["path"]) // a.part)])
+    req = BuildRequest.from_dict(d)
     o = req.options
+    o.real_3d = False
+    o.lidar_terrain = not a.no_lidar
     o.buildings = o.trees = o.satellite = o.street_furniture = o.walls = False
     if a.side_roads:
         o.side_roads = True

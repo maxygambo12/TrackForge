@@ -41,6 +41,7 @@ class Features:
     tree_rows: list[LineString]
     furniture: list[tuple[float, float, str, dict]] = field(default_factory=list)  # lon, lat, kind, tags
     barriers: list[tuple[LineString, str]] = field(default_factory=list)  # lon/lat line, barrier kind
+    water: list[Polygon] = field(default_factory=list)  # lon/lat: lakes, ponds, river areas
 
 
 FURNITURE = {"traffic_signals", "stop", "give_way", "street_lamp", "crossing", "bus_stop"}
@@ -61,7 +62,7 @@ def _num(v) -> float | None:
 def _query(bbox) -> dict:
     w, s, e, n = (round(v, 4) for v in bbox)
     key = hashlib.sha1(f"{w},{s},{e},{n}".encode()).hexdigest()[:16]
-    path = CACHE / f"feat5_{key}.json"  # v5: + traffic signs
+    path = CACHE / f"feat6_{key}.json"  # v6: + water
     if path.exists() and time.time() - path.stat().st_mtime < FRESH_DAYS * 86400:
         return json.loads(path.read_text("utf-8"))
     b = f"({s},{w},{n},{e})"
@@ -76,6 +77,9 @@ def _query(bbox) -> dict:
         f'node["highway"~"^(traffic_signals|stop|give_way|street_lamp|crossing|bus_stop)$"]{b};'
         f'way["barrier"~"^(guard_rail|jersey_barrier|concrete_block|wall|retaining_wall)$"]{b};'
         f'node["traffic_sign"]{b};'
+        f'way["natural"="water"]{b};relation["natural"="water"]{b};'
+        f'way["waterway"~"^(riverbank|river|canal)$"]{b};relation["waterway"="riverbank"]{b};'
+        f'way["landuse"~"^(reservoir|basin)$"]{b};'
         ");out body geom;"
     )
     try:
@@ -83,7 +87,7 @@ def _query(bbox) -> dict:
     except Exception:
         # Overpass unreachable: an older copy (stale, or from before signs / barriers were
         # added) still has the buildings, trees and furniture; better than losing them all
-        for old in (path, CACHE / f"feat4_{key}.json", CACHE / f"feat3_{key}.json"):
+        for old in (path, CACHE / f"feat5_{key}.json", CACHE / f"feat4_{key}.json", CACHE / f"feat3_{key}.json"):
             if old.exists():
                 return json.loads(old.read_text("utf-8"))
         raise
@@ -103,6 +107,7 @@ def fetch_features(bbox) -> Features:
     rows: list[LineString] = []
     furniture: list = []
     barriers: list = []
+    water: list = []
 
     def classify(tags) -> float | None:
         if tags.get("landuse") in TREE_LANDUSE or tags.get("natural") in ("wood",):
@@ -135,6 +140,12 @@ def fetch_features(bbox) -> Features:
                 if len(ring) >= 2:
                     rows.append(LineString(ring))
                 continue
+            if tags.get("waterway") in ("river", "canal") and "area" not in tags:
+                # a river drawn as its centre line: as wide as tagged, else typical
+                if len(ring) >= 2 and tags.get("tunnel") not in ("yes", "culvert"):
+                    w = _num(tags.get("width")) or (12.0 if tags["waterway"] == "river" else 8.0)
+                    water.append((LineString(ring), min(w, 80.0)))
+                continue
             if len(ring) >= 4 and ring[0] == ring[-1]:
                 polys = [Polygon(ring)]
         elif t == "relation":
@@ -150,6 +161,9 @@ def fetch_features(bbox) -> Features:
         polys = [p if p.is_valid else p.buffer(0) for p in polys]
         polys = [g for p in polys for g in getattr(p, "geoms", [p]) if isinstance(g, Polygon) and not g.is_empty]
         if not polys:
+            continue
+        if _is_water(tags):
+            water.extend(polys)
             continue
         is_part = "building:part" in tags and tags.get("building:part") != "no"
         if "building" in tags or is_part:
@@ -171,4 +185,12 @@ def fetch_features(bbox) -> Features:
             d = classify(tags)
             if d:
                 areas.extend((p, d) for p in polys)
-    return Features(buildings, areas, points, rows, furniture, barriers)
+    return Features(buildings, areas, points, rows, furniture, barriers, water)
+
+
+def _is_water(tags) -> bool:
+    if "building" in tags:
+        return False
+    return (tags.get("natural") == "water" and tags.get("water") not in ("wastewater", "dry")
+            or tags.get("waterway") == "riverbank" or tags.get("landuse") in ("reservoir", "basin")
+            and tags.get("basin") not in ("detention", "infiltration", "retention"))
