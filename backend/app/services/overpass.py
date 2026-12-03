@@ -88,6 +88,11 @@ def _query_raw(q: str) -> dict:
             except ValueError:  # HTML error page
                 errors.append(f"{url.split('/')[2]}: bad response")
                 continue
+            remark = str(data.get("remark") or "")
+            if "runtime error" in remark or "timed out" in remark or "out of memory" in remark:
+                # the server gave up part-way: the elements are incomplete, never cache them
+                errors.append(f"{url.split('/')[2]}: partial result ({remark[:60]})")
+                continue
             _preferred[0] = mi
             return data
         time.sleep(3 + rnd * 5)
@@ -137,9 +142,13 @@ def roads_in_bbox(bbox: tuple[float, float, float, float], max_tiles: int = 64, 
         raise OverpassError(
             f"Selection too large ({len(tiles)} map tiles, max {max_tiles}). Draw a smaller area."
         )
+    from concurrent.futures import ThreadPoolExecutor
+
     seen: dict[int, Way] = {}
-    for ix, iy in tiles:
-        for wd in _tile(ix, iy):
+    with ThreadPoolExecutor(max_workers=2) as pool:  # public servers allow two at a time
+        results = list(pool.map(lambda t: _tile(*t), tiles))
+    for ways in results:
+        for wd in ways:
             if wd["id"] not in seen:
                 seen[wd["id"]] = Way(wd["id"], wd["nodes"], [tuple(c) for c in wd["coords"]], wd["tags"])
     return list(seen.values())

@@ -24,6 +24,7 @@ interface State {
   tab: Tab;
   mode: DrawMode;
   basemap: Basemap;
+  satRoads: boolean; // streets and names drawn over the satellite photo
   helpOpen: boolean;
   mapboxFailed: boolean;
   satFailed: boolean;
@@ -53,6 +54,7 @@ interface State {
   setTab: (t: Tab) => void;
   setMode: (m: DrawMode) => void;
   setBasemap: (b: Basemap) => void;
+  setSatRoads: (on: boolean) => void;
   setHelp: (o: boolean) => void;
   setMapboxFailed: (v: boolean) => void;
   setSatFailed: (v: boolean) => void;
@@ -145,6 +147,7 @@ export const useStore = create<State>((set, get) => {
     tab: "build",
     mode: "road",
     basemap: "satellite",
+    satRoads: true,
     helpOpen: false,
     mapboxFailed: false,
     satFailed: false,
@@ -172,6 +175,7 @@ export const useStore = create<State>((set, get) => {
     setTab: (tab) => set({ tab }),
     setMode: (mode) => set({ mode }),
     setBasemap: (basemap) => set({ basemap }),
+    setSatRoads: (satRoads) => set({ satRoads }),
     setHelp: (helpOpen) => set({ helpOpen }),
     setMapboxFailed: (mapboxFailed) => set({ mapboxFailed }),
     setSatFailed: (satFailed) => set({ satFailed }),

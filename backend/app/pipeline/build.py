@@ -193,7 +193,10 @@ class Builder:
         if (opt.buildings or opt.trees or opt.street_furniture or opt.walls or opt.water) and not self.offline:
             self.p("osm", 0.6, "Downloading buildings, vegetation and barriers")
             try:
-                feats = fetch_features(bbox)
+                feats = fetch_features(  # only the map tiles the corridor touches
+                    bbox, tile_filter=lambda w, s, e, n: dom_ll_prep.intersects(box(w, s, e, n)),
+                    progress=lambda f: self.p("osm", 0.6 + 0.1 * f, self.eta(
+                        "Downloading buildings, vegetation and barriers", f)))
             except Exception as ex:  # objects are optional; don't fail the build
                 self.progress("osm", 0.7, f"OSM buildings/trees unavailable: {ex}")
                 self.warnings.append(f"OSM buildings/trees skipped: {ex}")

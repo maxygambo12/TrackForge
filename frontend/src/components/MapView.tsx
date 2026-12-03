@@ -27,6 +27,14 @@ function buildStyle(): StyleSpecification {
           maxzoom: 22,
           attribution: '© <a href="https://www.mapbox.com/about/maps/">Mapbox</a> © <a href="https://www.maxar.com/">Maxar</a>',
         },
+        satellite_streets: {
+          type: "raster",
+          // the same imagery with roads and street names drawn over it
+          tiles: [`https://api.mapbox.com/styles/v1/mapbox/satellite-streets-v12/tiles/512/{z}/{x}/{y}?access_token=${TOKEN}`],
+          tileSize: 512,
+          maxzoom: 22,
+          attribution: '© <a href="https://www.mapbox.com/about/maps/">Mapbox</a> © <a href="https://www.maxar.com/">Maxar</a> © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
+        },
         streets: {
           type: "raster",
           tiles: [`https://api.mapbox.com/styles/v1/mapbox/streets-v12/tiles/512/{z}/{x}/{y}@2x?access_token=${TOKEN}`],
@@ -49,7 +57,8 @@ function buildStyle(): StyleSpecification {
     { id: "bg", type: "background", paint: { "background-color": "#0f1115" } },
   ];
   if (HAS_MAPBOX) {
-    layers.push({ id: "satellite", type: "raster", source: "satellite" });
+    layers.push({ id: "satellite", type: "raster", source: "satellite", layout: { visibility: "none" } });
+    layers.push({ id: "satellite_streets", type: "raster", source: "satellite_streets" });
     layers.push({ id: "streets", type: "raster", source: "streets", layout: { visibility: "none" } });
   }
   layers.push({ id: "osm", type: "raster", source: "osm", layout: { visibility: HAS_MAPBOX ? "none" : "visible" } });
@@ -148,7 +157,8 @@ export default function MapView() {
       const mb = HAS_MAPBOX && !s.mapboxFailed;
       if (HAS_MAPBOX) {
         const sat = mb && !s.satFailed && s.basemap === "satellite";
-        map.setLayoutProperty("satellite", "visibility", sat ? "visible" : "none");
+        map.setLayoutProperty("satellite", "visibility", sat && !s.satRoads ? "visible" : "none");
+        map.setLayoutProperty("satellite_streets", "visibility", sat && s.satRoads ? "visible" : "none");
         map.setLayoutProperty("streets", "visibility", mb && !sat ? "visible" : "none");
       }
       map.setLayoutProperty("osm", "visibility", mb ? "none" : "visible");
@@ -214,9 +224,10 @@ export default function MapView() {
     map.on("error", (e) => {
       const ev = e as unknown as { sourceId?: string; error?: { status?: number } };
       const status = ev.error?.status;
-      if ((ev.sourceId === "satellite" || ev.sourceId === "streets") && status && [401, 403, 429].includes(status)) {
+      const isSat = ev.sourceId === "satellite" || ev.sourceId === "satellite_streets";
+      if ((isSat || ev.sourceId === "streets") && status && [401, 403, 429].includes(status)) {
         const st = useStore.getState();
-        if (ev.sourceId === "satellite" && !st.satFailed) {
+        if (isSat && !st.satFailed) {
           st.setSatFailed(true);
           st.showToast(`Mapbox refused satellite tiles (HTTP ${status}). Showing streets instead.`, "error");
         } else if (ev.sourceId === "streets" && !st.mapboxFailed) {

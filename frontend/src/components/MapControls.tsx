@@ -11,6 +11,8 @@ export default function MapControls() {
   const mbOk = HAS_MAPBOX && !mapboxFailed;
   const satOk = mbOk && !satFailed;
   const setBasemap = useStore((s) => s.setBasemap);
+  const satRoads = useStore((s) => s.satRoads);
+  const setSatRoads = useStore((s) => s.setSatRoads);
   return (
     <div className="map-controls">
       <SearchBox />
@@ -29,6 +31,18 @@ export default function MapControls() {
             Streets
           </button>
         </div>
+        {satOk && basemap === "satellite" && (
+          <div className="seg small">
+            <button
+              className={satRoads ? "on" : ""}
+              onClick={() => setSatRoads(!satRoads)}
+              aria-pressed={satRoads}
+              title={satRoads ? "Hide the roads and street names drawn over the satellite photo" : "Draw roads and street names over the satellite photo"}
+            >
+              Roads
+            </button>
+          </div>
+        )}
         <div className="zoom">
           <button className="icon-btn" onClick={() => getMap()?.zoomIn()} aria-label="Zoom in"><Icon name="plus" /></button>
           <button className="icon-btn" onClick={() => getMap()?.zoomOut()} aria-label="Zoom out"><Icon name="minus" /></button>

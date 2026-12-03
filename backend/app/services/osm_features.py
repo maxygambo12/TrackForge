@@ -67,7 +67,7 @@ def _query(bbox) -> dict:
         return json.loads(path.read_text("utf-8"))
     b = f"({s},{w},{n},{e})"
     q = (
-        "[out:json][timeout:180];("
+        "[out:json][timeout:90];("
         f'way["building:part"]{b};relation["building:part"]["type"="multipolygon"]{b};'
         f'way["building"]{b};relation["building"]["type"="multipolygon"]{b};'
         f'way["landuse"~"^(forest|orchard|vineyard)$"]{b};relation["landuse"="forest"]{b};'
@@ -99,8 +99,42 @@ def _ring(geom) -> list[tuple[float, float]]:
     return [(p["lon"], p["lat"]) for p in geom if p]
 
 
-def fetch_features(bbox) -> Features:
-    data = _query(bbox)
+TILE_DEG = 0.02  # same grid as the road tiles (~2 km)
+
+
+def _elements(bbox, tile_filter=None, progress=None) -> list[dict]:
+    """OSM elements in bbox, fetched per grid tile (only tiles tile_filter accepts, e.g. the
+    ones a long route's corridor touches), two at a time, deduplicated. Small queries finish
+    where one huge box would time out, and each tile is cached on its own."""
+    import math
+    from concurrent.futures import ThreadPoolExecutor
+
+    w, s, e, n = bbox
+    tiles = [(ix, iy) for ix in range(math.floor(w / TILE_DEG), math.floor(e / TILE_DEG) + 1)
+             for iy in range(math.floor(s / TILE_DEG), math.floor(n / TILE_DEG) + 1)]
+    boxes = [(ix * TILE_DEG, iy * TILE_DEG, (ix + 1) * TILE_DEG, (iy + 1) * TILE_DEG) for ix, iy in tiles]
+    boxes = [b for b in boxes if tile_filter is None or tile_filter(*b)]
+    seen, out, done = set(), [], [0]
+
+    def one(b):
+        d = _query(b)
+        done[0] += 1
+        if progress:
+            progress(done[0] / len(boxes))
+        return d
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for data in pool.map(one, boxes):
+            for el in data.get("elements", []):
+                k = (el.get("type"), el.get("id"))
+                if k not in seen:
+                    seen.add(k)
+                    out.append(el)
+    return out
+
+
+def fetch_features(bbox, tile_filter=None, progress=None) -> Features:
+    data = {"elements": _elements(bbox, tile_filter, progress)}
     buildings: list[Building] = []
     areas: list[tuple[Polygon, float]] = []
     points: list[Point] = []
