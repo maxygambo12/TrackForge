@@ -96,3 +96,30 @@ def test_ept_nodes_only_where_the_area_is(monkeypatch, tmp_path):
     ept = {"bounds": [0, 0, 0, 800, 800, 800]}
     nodes = set(p._nodes("x", ept, box(10, 10, 150, 590), tmp_path))
     assert nodes == {"0-0-0-0", "1-0-0-0", "2-0-0-0", "2-0-2-0"}  # depth <= 2, touching the area
+
+
+def test_an_older_survey_fills_where_the_newest_has_no_points(monkeypatch, tmp_path):
+    from app.services import lidar as L
+
+    monkeypatch.setattr(L, "CACHE", tmp_path)
+    area = box(-116.0, 34.0, -115.999, 34.001)
+    x0, y0 = L._merc(-116.0, 34.0)
+    x1, y1 = L._merc(-115.999, 34.001)
+    mid = (x0 + x1) / 2
+    rng = np.random.default_rng(1)
+
+    def pts(xa, xb, n=4000):
+        xyz = np.column_stack([rng.uniform(xa, xb, n), rng.uniform(y0, y1, n), np.full(n, 100.0)])
+        return xyz, np.full(n, 2, np.uint8), np.ones(n, np.uint8)
+
+    data = {"new": pts(x0, mid), "old": pts(x0, x1)}  # the new survey covers only the west half
+    p = L.USGS3DEP()
+    monkeypatch.setattr(p, "coverage", lambda a: [("new", 2020, "u/new/ept.json", area), ("old", 2010, "u/old/ept.json", area)])
+    monkeypatch.setattr(p, "_get", lambda url: b'{"bounds": [0, 0, 0, 1, 1, 1]}')
+    monkeypatch.setattr(p, "_nodes", lambda base, ept, am, d: [base.split("/")[-1]])
+    monkeypatch.setattr(p, "_node_points", lambda base, k, d: data[k])
+    xyz, c, nr = p.points(area)
+    west, east = xyz[:, 0] < mid - 10, xyz[:, 0] > mid + 10
+    assert east.sum() > 1000  # filled from the older survey
+    newer_west = np.isin(xyz[west, 0], data["new"][0][:, 0]).mean()
+    assert newer_west > 0.97  # the west stays the newer survey's

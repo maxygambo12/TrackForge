@@ -12,6 +12,7 @@ from typing import Callable
 import numpy as np
 import shapely
 from PIL import Image, ImageDraw
+from scipy.spatial import cKDTree
 from shapely.geometry import LineString, Point, Polygon, box
 from shapely.ops import unary_union
 from shapely.prepared import prep
@@ -34,7 +35,7 @@ from .furniture import build_furniture
 from . import package as PK
 from . import textures as TX
 from .meshutil import MeshBuilder, grid_chunks, submesh
-from .network import Network, area_mode, road_mode_with_side_roads, road_samples, road_surface
+from .network import UNPAVED_KEY, Network, area_mode, road_mode_with_side_roads, road_samples, road_surface
 from . import real3d as R3
 from .sat_trees import satellite_trees
 from .scene import Dummy, Material, Mesh, Scene, Texture, dummy_matrix, vertex_normals
@@ -157,6 +158,14 @@ class Builder:
 
     # ------------------------------------------------------------------ steps
     def run(self, preview_only: bool = False) -> dict:
+        try:
+            return self._run(preview_only)
+        finally:  # the per-build LiDAR tile store is temporary (also on errors / cancel)
+            if getattr(self, "_gc", None) is not None:
+                self._gc.clear()
+                self._gc = None
+
+    def _run(self, preview_only: bool = False) -> dict:
         t0 = time.time()
         req = self.req
         opt = req.options
@@ -298,6 +307,14 @@ class Builder:
         self.material("road_shoulder", "shoulder.dds", TX.shoulder(), ksAmbient=0.4, ksDiffuse=0.45)
         roads_mb, sh_mb, j_mb = G.build_road_surfaces(net)
         for key, mb in sorted(roads_mb.items()):  # one material per lane marking (lanes, one-way)
+            if key == UNPAVED_KEY:  # dirt / gravel: its own look and grip (GRAVEL in surfaces.ini)
+                self.material("road_gravel", "gravel_road.dds", TX.gravel_road(), ksAmbient=0.45, ksDiffuse=0.5)
+                pos, uv, nrm, idx = mb.arrays()
+                self.add_mesh("1GRAVEL_surface", "road_gravel", pos, uv, idx, nrm, cast_shadows=False)
+                self.stats["unpaved_m"] = round(sum(
+                    float(np.sum(np.diff(ln.s[:len(ln.xy)])[np.asarray(ln.unpaved, bool)[1:]]))
+                    for ln in net.lines if ln.unpaved is not None), 0)
+                continue
             lanes, oneway = key // 2, bool(key % 2)
             mat = f"road_asphalt_{lanes}{'o' if oneway else ''}"
             self.material(mat, f"asphalt_{lanes}{'o' if oneway else ''}.dds", TX.asphalt(lanes=lanes, oneway=oneway),
@@ -434,6 +451,12 @@ class Builder:
         self.stats["water_bodies"] = len(self.water)
         return W.carve(natural, self.water)
 
+    def _grid_cache(self):
+        """Per-build store of processed LiDAR tiles shared by the ground and objects passes."""
+        if getattr(self, "_gc", None) is None:
+            self._gc = R3.GridCache(self.out / "_lidar_tiles")
+        return self._gc
+
     def _lidar_terrain(self, hm, domain):
         """The heightmap with laser-measured bare ground wherever a survey covers the selection."""
         area = domain.buffer(60)
@@ -447,7 +470,8 @@ class Builder:
             return hm
         try:
             lhm = R3.lidar_ground(providers, area, self.proj, hm, progress=lambda f: self.p(
-                "elevation", 0.7 + 0.1 * f, self.eta("Reading laser-measured ground (LiDAR)", f)))
+                "elevation", 0.7 + 0.1 * f, self.eta("Reading laser-measured ground (LiDAR)", f)),
+                grid_cache=self._grid_cache())
         except BuildCancelled:
             raise
         except Exception as ex:
@@ -485,7 +509,7 @@ class Builder:
             lb, trees, covered, used = R3.lidar_buildings_and_trees(
                 providers, domain, self.proj, progress=lambda f: self.p(
                     "objects", 0.02 + 0.08 * f, self.eta("Measuring buildings and trees from LiDAR", f)),
-                footprints=[p for p, _ in existing], measured=measured)
+                footprints=[p for p, _ in existing], measured=measured, grid_cache=self._grid_cache())
         except BuildCancelled:
             raise
         except Exception as ex:
@@ -645,18 +669,33 @@ class Builder:
                     self.warnings.append(f"Trees from the satellite photo skipped: {ex}")
             if extra is None and sat_p is not None:
                 extra = (sat_p, sat_k)
-            P, K, TH, TW = G.scatter_trees(areas, pts, rows, excl, domain, cap=30000, near=LineString(net.main.xy),
+            cap = tree_cap(net.main.length)
+            P, K, TH, TW = G.scatter_trees(areas, pts, rows, excl, domain, cap=cap, near=LineString(net.main.xy),
                                            extra=extra, return_sizes=True)
+            self.stats["tree_cap"] = cap
             if len(P):
                 self.material("tree", "tree.dds", TX.tree_sprite(), alpha=True, ksAmbient=0.5, ksDiffuse=0.4)
                 self.material("tree_bark", "bark.dds", TX.bark(), ksAmbient=0.45, ksDiffuse=0.5)
-                tmb, trunk_mb = MeshBuilder(), MeshBuilder()
-                G.build_trees(P, model, tmb, kinds=K, trunks=trunk_mb, heights=TH, widths=TW)
+                # trunks you can reach are solid (WALL); further out they are scenery only, which
+                # keeps the collision mesh small when there are tens of thousands of trees
+                rs = road_samples(net)
+                d_road = cKDTree(rs[:, :2]).query(P)[0] if len(rs) else np.full(len(P), np.inf)
+                solid = d_road < SOLID_TREES_M
+                tmb, trunk_mb, far_mb = MeshBuilder(), MeshBuilder(), MeshBuilder()
+                for sel, tr in ((solid, trunk_mb), (~solid, far_mb)):
+                    if sel.any():
+                        G.build_trees(P[sel], model, tmb, kinds=K[sel], trunks=tr, heights=TH[sel], widths=TW[sel])
                 pos, uv, nrm, idx = tmb.arrays()
                 self.add_mesh("trees", "tree", pos, uv, idx, nrm, group="objects", cast_shadows=True, chunk=300.0)
-                pos, uv, nrm, idx = trunk_mb.arrays()  # solid trunks: you hit a tree (WALL surface)
-                self.add_mesh("1WALL_tree_trunks", "tree_bark", pos, uv, idx, nrm, group="objects",
-                              cast_shadows=True, chunk=300.0)
+                if not trunk_mb.empty():
+                    pos, uv, nrm, idx = trunk_mb.arrays()  # solid trunks: you hit a tree (WALL surface)
+                    self.add_mesh("1WALL_tree_trunks", "tree_bark", pos, uv, idx, nrm, group="objects",
+                                  cast_shadows=True, chunk=300.0)
+                if not far_mb.empty():
+                    pos, uv, nrm, idx = far_mb.arrays()
+                    self.add_mesh("tree_trunks_far", "tree_bark", pos, uv, idx, nrm, group="objects",
+                                  cast_shadows=True, chunk=300.0)
+                self.stats["trees_solid"] = int(solid.sum())
                 n_t = len(P)
         self.stats["trees"] = n_t
         if opt.street_furniture:
@@ -922,6 +961,15 @@ class FlatHeightmap:
 
     def sample(self, lon, lat):
         return np.zeros(np.shape(lon))
+
+
+SOLID_TREES_M = 40.0  # trunks this close to a road centreline have collision
+
+
+def tree_cap(route_m: float) -> int:
+    """How many trees a build may place: 1500 per km of route (the trees nearest the route
+    are kept), at least 30 000 and at most 80 000 (~20 triangles each)."""
+    return int(np.clip(1.5 * route_m, 30000, 80000))
 
 
 def merge_missing_buildings(osm: list, extra: list) -> list:

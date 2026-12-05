@@ -163,3 +163,21 @@ def water() -> Image.Image:
     n = _noise(256, 256, 31, (1, 4, 16, 64), (0.2, 0.3, 0.3, 0.2))
     img = _rgb((38, 62, 70), n, 26)
     return img.filter(ImageFilter.GaussianBlur(0.8))
+
+
+def gravel_road() -> Image.Image:
+    """Dirt / gravel road across its width (u 0..1), repeating every ROAD_TEX_LENGTH_M: a
+    grey-brown packed surface with loose stones and two darker, smoother wheel tracks."""
+    w, h = 512, 1024
+    n = _noise(h, w, 41, (1, 2, 8, 48), (0.35, 0.3, 0.2, 0.15))
+    rng = np.random.default_rng(42)
+    speck = (rng.random((h, w)) > 0.985).astype(np.float32) * rng.uniform(-60, 60, (h, w))
+    base = np.array([122, 110, 92], np.float32)
+    u = np.linspace(0, 1, w)[None, :]
+    ruts = np.zeros((1, w), np.float32)
+    for c in (0.28, 0.72):  # wheel tracks of a car on a ~4-5 m road
+        ruts += np.exp(-((u - c) / 0.07) ** 2)
+    img = base[None, None, :] + (n[..., None] - 0.5) * 48 + speck[..., None] - (ruts * 16)[..., None]
+    edge = np.clip(1 - np.minimum(u, 1 - u) / 0.06, 0, 1)  # looser, darker material at the edges
+    img -= (edge * 10)[..., None]
+    return Image.fromarray(np.clip(img, 0, 255).astype(np.uint8), "RGB")

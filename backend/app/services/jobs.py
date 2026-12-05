@@ -185,6 +185,15 @@ def list_maps() -> list[dict]:
         meta["has_thumb"] = (track / "ui" / "preview.png").exists()
         meta["installed"] = is_installed(d.name, AC_INSTALL_PATH)
         meta["track_dir"] = str(track)
+        if meta.get("status") == "building" and manager.active_for(d.name) is None:
+            # nothing is building it: the server stopped or restarted mid-build (e.g. the PC
+            # slept or was shut down). Don't leave it "building" forever (that also blocks Rebuild).
+            note = ("The last build was interrupted (the app stopped or restarted). "
+                    "Rebuild it: everything downloaded so far is kept.")
+            if meta["has_track"]:
+                meta["status"], meta["error"] = "built", note + " The previous build is still here."
+            else:
+                meta["status"], meta["error"] = "error", note
         out.append(meta)
     out.sort(key=lambda m: m.get("updated", 0), reverse=True)
     return out

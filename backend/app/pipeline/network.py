@@ -60,6 +60,7 @@ class RoadLine:
     oneway: np.ndarray | None = None  # per point: one-way carriageway (no centre line)
     speed: np.ndarray | None = None  # per point: posted speed limit (NaN unknown), in speed_unit
     speed_unit: str = "km/h"
+    unpaved: np.ndarray | None = None  # per point: dirt / gravel surface (OSM surface=*)
     s: np.ndarray = field(init=False)
 
     def __post_init__(self):
@@ -76,7 +77,10 @@ class RoadLine:
         """Per point (lanes, oneway) packed as lanes * 2 + oneway: selects the road marking."""
         n = np.full(len(self.xy), 2) if self.lanes is None else np.asarray(self.lanes, int)
         o = np.zeros(len(self.xy), int) if self.oneway is None else np.asarray(self.oneway, int)
-        return np.clip(n, 1, MAX_LANES) * 2 + o
+        k = np.clip(n, 1, MAX_LANES) * 2 + o
+        if self.unpaved is not None:
+            k = np.where(np.asarray(self.unpaved, bool), UNPAVED_KEY, k)  # dirt: no markings
+        return k
 
     def p3(self) -> np.ndarray:
         return np.column_stack([self.xy, self.h + self.lift])
@@ -124,6 +128,19 @@ def _tag_width(tags: dict) -> float | None:
         return float(str(tags["width"]).split(";")[0].replace("m", "").strip())
     except ValueError:
         return None
+
+
+UNPAVED_KEY = 99  # lane key of dirt / gravel surface (its own material and physics)
+UNPAVED = {"unpaved", "gravel", "fine_gravel", "dirt", "ground", "compacted", "earth", "mud", "sand", "grass",
+           "pebblestone", "rock", "woodchips", "grass_paver"}
+
+
+def is_unpaved(tags: dict) -> bool:
+    """Dirt or gravel road (OSM surface=*, or a track graded rougher than grade1)."""
+    s = str(tags.get("surface", "")).split(";")[0].strip()
+    if s:
+        return s in UNPAVED
+    return tags.get("highway") == "track" and tags.get("tracktype") not in (None, "grade1")
 
 
 def lanes_from_tags(tags: dict) -> int:
@@ -393,14 +410,17 @@ def road_mode(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap
         hw = np.array([half_width_from_tags(t) for t in tags])
         key = np.array([min(lanes_from_tags(t), MAX_LANES) * 2 + int(is_oneway(t)) for t in tags])
         sp = [parse_maxspeed(t.get("maxspeed")) for t in tags]
+        unp = np.array([int(is_unpaved(t)) for t in tags])
     else:
         hw, key = np.full(len(xy), 3.5), np.full(len(xy), 4)
         sp = [None] * len(xy)
+        unp = np.zeros(len(xy), int)
     units = [u for v in sp if v for u in [v[1]]]
     speed_unit = max(set(units), key=units.count) if units else "km/h"
     speed = _clean_runs(np.array([v[0] if v and v[1] == speed_unit else -1.0 for v in sp]), int(100 / STEP), closed)
     speed = np.where(speed < 0, np.nan, speed)
     key = _clean_runs(key, int(60 / STEP), closed)  # lane changes: no blips shorter than 60 m
+    unp = _clean_runs(unp, int(60 / STEP), closed).astype(bool)
     # widths change gently (no steps in the ribbon)
     hw = moving_average(_median(hw, 25), 31, closed)
 
@@ -408,7 +428,8 @@ def road_mode(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap
                 for w in ways if len(w.coords) >= 2]
     lit_frac = np.nanmean(_nearest_way_hw(lit_ways, xy[::10], max_d=15.0)) if lit_ways else 0.0
     line = RoadLine(xy, np.zeros(len(xy)), hw, closed=closed, kind="main", lit=bool(lit_frac > 0.5),
-                    lanes=key // 2, oneway=(key % 2).astype(bool), speed=speed, speed_unit=speed_unit)
+                    lanes=key // 2, oneway=(key % 2).astype(bool), speed=speed, speed_unit=speed_unit,
+                    unpaved=unp)
     line.h_dem = _sample_h(hm, proj, xy)
     line.h = smooth_heights(line.h_dem, line.s, closed)  # provisional; the solver refines it
     if structures:
@@ -665,7 +686,8 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
                           lit=tags.get("lit") in ("yes", "24/7", "automatic", "sunset-sunrise"),
                           lanes=np.full(len(rs), lanes_from_tags(tags)), oneway=np.full(len(rs), is_oneway(tags)),
                           speed=np.full(len(rs), (parse_maxspeed(tags.get("maxspeed")) or (np.nan,))[0]),
-                          speed_unit=(parse_maxspeed(tags.get("maxspeed")) or (0, "km/h"))[1])
+                          speed_unit=(parse_maxspeed(tags.get("maxspeed")) or (0, "km/h"))[1],
+                          unpaved=np.full(len(rs), is_unpaved(tags)))
             ln.h_dem = _sample_h(hm, proj, rs)
             ln.h = smooth_heights(ln.h_dem, ln.s, False)  # provisional; the solver refines it
             code = struct_code(tags) if structures else 0

@@ -141,19 +141,24 @@ class USGS3DEP:
         np.savez_compressed(path, xyz=xyz.astype(np.float64), c=c, nr=nr)
         return xyz, c, nr
 
+    PATCH = 5.0  # m: newest-survey-wins is decided per patch of this size
+
     def points(self, area_ll, progress=None):
-        """(xyz (N, 3) EPSG:3857 metres, class (N,), returns (N,)); newest survey per place."""
-        remaining = area_ll
+        """(xyz (N, 3) EPSG:3857 metres, class (N,), returns (N,)); newest survey per place.
+
+        Survey outlines in the index are drawn generously: the newest survey may claim a place
+        and have no points there. So each survey (newest first) supplies only the patches no
+        newer survey has points in, and older surveys are asked until the area is filled."""
+        area_m = _to_merc(area_ll)
+        ax0, ay0, ax1, ay1 = area_m.bounds
+        nx = max(1, int(np.ceil((ax1 - ax0) / self.PATCH)))
+        ny = max(1, int(np.ceil((ay1 - ay0) / self.PATCH)))
+        taken = np.zeros((ny, nx), bool)  # patches a newer survey already supplies
         parts_xyz, parts_c, parts_nr = [], [], []
-        sets = self.coverage(area_ll)
-        jobs = []
-        for name, year, url, geom in sets:
-            if remaining.is_empty:
+        sets = [s for s in self.coverage(area_ll) if not s[3].intersection(area_ll).is_empty]
+        for si, (name, year, url, geom) in enumerate(sets):
+            if taken.mean() > 0.995:
                 break
-            take = remaining.intersection(geom)
-            if take.is_empty or take.area < 1e-9:
-                continue
-            remaining = remaining.difference(geom)
             base = url.rsplit("/", 1)[0]
             ds_dir = CACHE / name
             ds_dir.mkdir(parents=True, exist_ok=True)
@@ -161,28 +166,36 @@ class USGS3DEP:
             if not ept_path.exists():
                 ept_path.write_bytes(self._get(url))
             ept = json.loads(ept_path.read_text())
-            take_m = _to_merc(take)
-            for k in self._nodes(base, ept, take_m, ds_dir):
-                jobs.append((base, k, ds_dir, take_m))
-        done = [0]
+            jobs = self._nodes(base, ept, area_m, ds_dir)
 
-        def work(job):
-            base, k, ds_dir, take_m = job
-            xyz, c, nr = self._node_points(base, k, ds_dir)
-            if len(xyz):
-                inside = shapely.contains_xy(take_m, xyz[:, 0], xyz[:, 1])
-                xyz, c, nr = xyz[inside], c[inside], nr[inside]
-            done[0] += 1
-            if progress:
-                progress(done[0] / max(1, len(jobs)))
-            return xyz, c, nr
+            def work(k, base=base, ds_dir=ds_dir):
+                xyz, c, nr = self._node_points(base, k, ds_dir)
+                if len(xyz):  # crop to the area's box (cheap); the grid ignores the rest
+                    inside = (xyz[:, 0] >= ax0) & (xyz[:, 0] < ax1) & (xyz[:, 1] >= ay0) & (xyz[:, 1] < ay1)
+                    xyz, c, nr = xyz[inside], c[inside], nr[inside]
+                return xyz, c, nr
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for xyz, c, nr in pool.map(work, jobs):
-                if len(xyz):
-                    parts_xyz.append(xyz)
-                    parts_c.append(c)
-                    parts_nr.append(nr)
+            got = []
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for j, r in enumerate(pool.map(work, jobs)):
+                    if len(r[0]):
+                        got.append(r)
+                    if progress:
+                        progress((si + (j + 1) / max(1, len(jobs))) / len(sets))
+            if not got:
+                continue
+            xyz = np.vstack([g[0] for g in got])
+            c = np.concatenate([g[1] for g in got])
+            nr = np.concatenate([g[2] for g in got])
+            ix = np.clip(((xyz[:, 0] - ax0) / self.PATCH).astype(np.int64), 0, nx - 1)
+            iy = np.clip(((xyz[:, 1] - ay0) / self.PATCH).astype(np.int64), 0, ny - 1)
+            keep = ~taken[iy, ix]
+            if not keep.any():
+                continue
+            parts_xyz.append(xyz[keep]); parts_c.append(c[keep]); parts_nr.append(nr[keep])
+            mine = np.zeros_like(taken)
+            mine[iy[keep], ix[keep]] = True
+            taken |= mine
         if not parts_xyz:
             return np.zeros((0, 3)), np.zeros(0, np.uint8), np.zeros(0, np.uint8)
         return np.vstack(parts_xyz), np.concatenate(parts_c), np.concatenate(parts_nr)

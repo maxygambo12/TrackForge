@@ -37,6 +37,35 @@ def merc_to_lonlat(x, y):
 
 # ----------------------------------------------------------------------------- trees
 
+def merc_to_enu(x, y, proj):
+    """Web Mercator -> local ENU for many points. Over one LiDAR tile the projection is a
+    smooth, nearly linear map, so a quadratic fitted to 64 exactly projected points matches
+    it to well under a millimetre at a fraction of the cost of projecting every point."""
+    x = np.asarray(x, float)
+    y = np.asarray(y, float)
+    if len(x) < 2000:
+        lon, lat = merc_to_lonlat(x, y)
+        return proj.fwd(lon, lat)
+    gx, gy = np.meshgrid(np.linspace(x.min(), x.max(), 8), np.linspace(y.min(), y.max(), 8))
+    gx, gy = gx.ravel(), gy.ravel()
+    lon, lat = merc_to_lonlat(gx, gy)
+    ge, gn = proj.fwd(lon, lat)
+    cx, cy = gx.mean(), gy.mean()
+    sx = max(np.ptp(gx), 1.0)
+    sy = max(np.ptp(gy), 1.0)
+
+    def basis(u, v):
+        u = (u - cx) / sx
+        v = (v - cy) / sy
+        return np.column_stack([np.ones_like(u), u, v, u * u, u * v, v * v])
+
+    B = basis(gx, gy)
+    ce = np.linalg.lstsq(B, ge, rcond=None)[0]
+    cn = np.linalg.lstsq(B, gn, rcond=None)[0]
+    A = basis(x, y)
+    return A @ ce, A @ cn
+
+
 def tree_peaks(H, cell, min_height=3.0, min_gap=4.0):
     """Treetops in a canopy height grid: local maxima at least min_gap m apart, taller than
     min_height. Returns (rows, cols, heights, crown widths)."""
@@ -258,6 +287,57 @@ def _raster_grids(surf, ground):
     return ground, s, ok.astype(np.int64), zeros, zeros, zeros
 
 
+class GridCache:
+    """Processed tile grids kept on disk for the length of one build, so the ground pass and
+    the buildings / trees pass don't both read and grid the same laser data (the second pass
+    took as long as the first). Absent tiles are remembered too."""
+
+    def __init__(self, folder):
+        from pathlib import Path
+        self.dir = Path(folder)
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, name, x0, y0):
+        import hashlib
+        return self.dir / (hashlib.sha1(f"{name}|{x0:.1f}|{y0:.1f}".encode()).hexdigest()[:20] + ".npz")
+
+    def get(self, name, x0, y0):
+        p = self._path(name, x0, y0)
+        if not p.exists():
+            return False, None
+        z = np.load(p)
+        if "none" in z.files:
+            return True, None
+        g = (z["ground"].astype(float), z["surf"].astype(float), z["cnt"].astype(np.int64), z["multi"].astype(np.int64),
+             z["bld"].astype(np.int64), z["veg"].astype(np.int64))
+        return True, (g, float(z["share"]), bool(z["raster"]), z["have"])
+
+    def put(self, name, x0, y0, got):
+        p = self._path(name, x0, y0)
+        if got is None:
+            np.savez(p, none=np.zeros(1))
+            return
+        g, share, raster, have = got
+        u16 = lambda a: np.clip(a, 0, 65535).astype(np.uint16)  # noqa: E731
+        np.savez(p, ground=g[0].astype(np.float32), surf=g[1].astype(np.float32), cnt=u16(g[2]), multi=u16(g[3]),
+                 bld=u16(g[4]), veg=u16(g[5]), share=share, raster=raster, have=have)
+
+    def clear(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def _cached_tile_grids(cache, provider, area_ll, proj, x0, y0, nx, ny):
+    if cache is not None:
+        hit, got = cache.get(provider.name, x0, y0)
+        if hit:
+            return got
+    got = _tile_grids(provider, area_ll, proj, x0, y0, nx, ny)
+    if cache is not None:
+        cache.put(provider.name, x0, y0, got)
+    return got
+
+
 def _tile_grids(provider, area_ll, proj, x0, y0, nx, ny):
     """(grids for _classify, share of the tile with data, raster?, mask of cells with data)
     from one provider, or None."""
@@ -272,8 +352,7 @@ def _tile_grids(provider, area_ll, proj, x0, y0, nx, ny):
     xyz, cls, nr = provider.points(area_ll)
     if len(xyz) < 100:
         return None
-    lon, lat = merc_to_lonlat(xyz[:, 0], xyz[:, 1])
-    e, n = proj.fwd(lon, lat)
+    e, n = merc_to_enu(xyz[:, 0], xyz[:, 1], proj)
     g = _grids(np.column_stack([e, n]), xyz[:, 2], cls, nr, x0, y0, nx, ny)
     if g is None:
         return None
@@ -340,15 +419,21 @@ class LidarHeightmap:
     def _sample(self, e, n):
         g = np.zeros(len(e))
         w = np.zeros(len(e))
+        if not len(e):
+            return g, w
         tx = np.floor(e / TILE) * TILE
         ty = np.floor(n / TILE) * TILE
-        keys = np.unique(np.column_stack([tx, ty]), axis=0) if len(e) else []
-        for kx, ky in keys:
+        # group the points by tile once (not one full pass per tile)
+        keys, inv = np.unique(np.column_stack([tx, ty]), axis=0, return_inverse=True)
+        inv = inv.ravel()
+        order = np.argsort(inv, kind="stable")
+        bounds = np.searchsorted(inv[order], np.arange(len(keys) + 1))
+        for j, (kx, ky) in enumerate(keys):
             t = self.tiles.get((float(kx), float(ky)))
             if t is None:
                 continue
             ground, weight = t
-            m = (tx == kx) & (ty == ky)
+            m = order[bounds[j]:bounds[j + 1]]
             x0, y0 = kx - MARGIN, ky - MARGIN
             cols = (e[m] - x0) / GROUND_CELL - 0.5
             rows = (n[m] - y0) / GROUND_CELL - 0.5
@@ -367,7 +452,7 @@ class LidarHeightmap:
         return (h.ravel() * (1 - w) + g * w).reshape(h.shape)
 
 
-def lidar_ground(providers, domain, proj, base, progress=None, min_share=0.5):
+def lidar_ground(providers, domain, proj, base, progress=None, min_share=0.5, grid_cache=None):
     """LidarHeightmap over domain: laser bare ground from the first provider with data in each
     tile, datum-matched to `base` (the coarse heightmap) and feathered at coverage edges."""
     if not isinstance(providers, (list, tuple)):
@@ -385,7 +470,7 @@ def lidar_ground(providers, domain, proj, base, progress=None, min_share=0.5):
             try:
                 if not prov.covers(area_ll):
                     continue
-                r = _tile_grids(prov, area_ll, proj, x0, y0, nx, ny)
+                r = _cached_tile_grids(grid_cache, prov, area_ll, proj, x0, y0, nx, ny)
             except (IOError, OSError):
                 fails[prov.name] = fails.get(prov.name, 0) + 1
                 continue
@@ -433,7 +518,7 @@ def lidar_ground(providers, domain, proj, base, progress=None, min_share=0.5):
 
 
 def lidar_buildings_and_trees(providers, domain, proj, progress=None, min_share=0.5, footprints=None,
-                              measured=None):
+                              measured=None, grid_cache=None):
     """Buildings [(poly ENU, height, roof height)], trees (P, H, W), the part of domain that was
     measured (ENU polygon) and {provider name: tiles} from LiDAR / height grids over domain.
     Each tile uses the first provider whose data covers at least min_share of it.
@@ -459,7 +544,7 @@ def lidar_buildings_and_trees(providers, domain, proj, progress=None, min_share=
             try:
                 if not prov.covers(area_ll):
                     continue
-                got = _tile_grids(prov, area_ll, proj, x0, y0, nx, ny)
+                got = _cached_tile_grids(grid_cache, prov, area_ll, proj, x0, y0, nx, ny)
             except (IOError, OSError) as ex:  # one service down: try the next, keep going
                 errors.append(str(ex))
                 fails[prov.name] = fails.get(prov.name, 0) + 1

@@ -69,3 +69,17 @@ def test_offline_job_runs_end_to_end(tmp_path, monkeypatch):
     assert (tmp_path / "unit_track" / "build.json").exists()
     assert any(e["type"] == "done" for e in job.events)
     assert all(job.steps[k]["state"] == "done" for k in job.steps)
+
+
+def test_a_build_interrupted_by_a_restart_is_not_stuck_building(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "BUILDS_DIR", tmp_path)
+    for tid, has_track in (("fresh", False), ("rebuilt", True)):
+        jobs.save_meta(tid, {"id": tid, "name": tid, "status": "building", "updated": time.time()}) \
+            if (tmp_path / tid).mkdir() is None else None
+        if has_track:
+            t = tmp_path / tid / "track" / tid
+            t.mkdir(parents=True)
+            (t / jobs.MARKER).write_text("{}")
+    maps = {m["id"]: m for m in jobs.list_maps()}
+    assert maps["fresh"]["status"] == "error" and "interrupted" in maps["fresh"]["error"]
+    assert maps["rebuilt"]["status"] == "built" and "previous build" in maps["rebuilt"]["error"]

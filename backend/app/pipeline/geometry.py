@@ -303,7 +303,8 @@ def densify_near(ln: RoadLine, etree, zone: float = JOIN_ZONE, step: float = JOI
 
     return dataclasses.replace(ln, xy=new_xy, h=np.interp(t, s, h), hw=np.interp(t, s, hw),
                                struct=carry(ln.struct, np.int8), lanes=carry(ln.lanes, int),
-                               oneway=carry(ln.oneway, bool), speed=carry(ln.speed, float), h_dem=None)
+                               oneway=carry(ln.oneway, bool), speed=carry(ln.speed, float),
+                               unpaved=carry(ln.unpaved, bool), h_dem=None)
 
 
 def build_road(ln: RoadLine, road, shoulder: MeshBuilder, tuck=None, end_tuck=None,
@@ -733,8 +734,14 @@ def terrain_points(domain, net: Network, model: TerrainModel, max_points: int = 
     gy = np.arange(y0 + sf / 2, y1, sf)
     F = np.column_stack([a.ravel() for a in np.meshgrid(gx, gy)])
     if len(F):
-        d, _, hw = model.road_info(F)
-        F = F[d > hw + reach]
+        # the grid spans the bounding box: a long diagonal route's box is mostly outside the
+        # corridor, so drop those points before looking for roads (and only look within reach)
+        F = F[shapely.contains_xy(domain, F[:, 0], F[:, 1])]
+    if len(F):
+        d, i = model.tree.query(F, k=1, distance_upper_bound=model.max_reach)
+        far = ~np.isfinite(d)
+        hw = model.samples[np.where(far, 0, i), 3]
+        F = F[far | (d > hw + reach)]
 
     # 4) boundary
     B = []

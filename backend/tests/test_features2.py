@@ -105,3 +105,27 @@ def test_ponds_are_flat_and_rivers_fall():
     rp = np.array([[100.0, 200.0], [1400.0, 200.0]])
     lv = r.level_at(rp)
     assert lv[1] - lv[0] > 10  # the river follows the valley down (13 m over 1.3 km)
+
+
+def test_tile_grids_are_shared_between_passes(tmp_path):
+    from app.pipeline.real3d import GridCache
+
+    class Counting(_Survey):
+        calls = 0
+
+        def grids(self, cx, cy, proj):
+            type(self).calls += 1
+            return super().grids(cx, cy, proj)
+
+    proj = LocalProjection(5.0, 52.0)
+    dom = box(0, 0, 1100, 500)
+    cache = GridCache(tmp_path / "tiles")
+    hm1 = R.lidar_ground([Counting()], dom, proj, _Flat(), grid_cache=cache)
+    n = Counting.calls
+    b, trees, covered, used = R.lidar_buildings_and_trees([Counting()], dom, proj, grid_cache=cache)
+    assert Counting.calls == n and used == {"survey": 2}  # second pass: no new reads
+    hm2 = R.lidar_ground([Counting()], dom, proj, _Flat())  # same result without the cache
+    lon, lat = proj.inv(np.array([100.0, 300.0]), np.array([300.0, 100.0]))
+    assert np.allclose(hm1.sample(lon, lat), hm2.sample(lon, lat), atol=1e-4)
+    cache.clear()
+    assert not (tmp_path / "tiles").exists()

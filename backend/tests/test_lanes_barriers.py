@@ -272,3 +272,28 @@ def test_stop_line_across_the_approaching_lane_and_lights_under_lamps():
     assert pos[:, 1].max() <= 0.0 and pos[:, 1].min() >= -hw
     assert len(lamps) == 1 and 7.0 < lamps[0][2] < 8.0  # light just under the lamp head
     assert not meshes["lamp_glow"].empty()
+
+
+def test_tree_budget_grows_with_the_route():
+    from app.pipeline.build import tree_cap
+
+    assert tree_cap(5000) == 30000 and tree_cap(39000) == 58500 and tree_cap(200000) == 80000
+
+
+def test_dirt_roads_get_their_own_surface():
+    from app.pipeline.network import UNPAVED_KEY, is_unpaved
+    from app.pipeline.package import SURFACES_INI
+    from app.pipeline.textures import gravel_road
+
+    assert is_unpaved({"surface": "gravel"}) and is_unpaved({"highway": "track", "tracktype": "grade3"})
+    assert not is_unpaved({"surface": "asphalt"}) and not is_unpaved({"highway": "residential"})
+    road = _line(0, 300, kind="main")
+    road.unpaved = road.xy[:, 0] > 150
+    keys = road.lane_keys()
+    assert (keys[road.unpaved] == UNPAVED_KEY).all() and (keys[~road.unpaved] != UNPAVED_KEY).all()
+    net = Network([road], road, [])
+    roads, sh, jn = G.build_road_surfaces(net)
+    assert UNPAVED_KEY in roads and len(roads) == 2
+    gx = roads[UNPAVED_KEY].arrays()[0]
+    assert gx[:, 0].min() > 140  # the gravel mesh covers the dirt section only
+    assert "KEY=GRAVEL" in SURFACES_INI and gravel_road().size == (512, 1024)
