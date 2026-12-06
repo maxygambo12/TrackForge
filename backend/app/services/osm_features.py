@@ -133,6 +133,39 @@ def _elements(bbox, tile_filter=None, progress=None) -> list[dict]:
     return out
 
 
+def _coast_tile(b) -> list:
+    """Coastline ways (lon/lat point lists, land on the left) touching one grid tile, cached."""
+    w, s, e, n = (round(v, 4) for v in b)
+    key = hashlib.sha1(f"coast:{w},{s},{e},{n}".encode()).hexdigest()[:16]
+    path = CACHE / f"coast1_{key}.json"
+    if path.exists():
+        return json.loads(path.read_text("utf-8"))
+    data = _query_raw(f'[out:json][timeout:60];way["natural"="coastline"]({s},{w},{n},{e});out geom;')
+    ways = [[(p["lon"], p["lat"]) for p in el["geometry"]] for el in data.get("elements", [])
+            if el.get("type") == "way" and len(el.get("geometry") or []) >= 2]
+    path.write_text(json.dumps(ways), "utf-8")
+    return ways
+
+
+def fetch_coastlines(bbox, tile_filter=None) -> list[LineString]:
+    """OSM coastlines (lon/lat; by convention the land is on the left, the sea on the right)."""
+    import math
+
+    w, s, e, n = bbox
+    boxes = [(ix * TILE_DEG, iy * TILE_DEG, (ix + 1) * TILE_DEG, (iy + 1) * TILE_DEG)
+             for ix in range(math.floor(w / TILE_DEG), math.floor(e / TILE_DEG) + 1)
+             for iy in range(math.floor(s / TILE_DEG), math.floor(n / TILE_DEG) + 1)]
+    boxes = [b for b in boxes if tile_filter is None or tile_filter(*b)]
+    seen, out = set(), []
+    for b in boxes:
+        for pts in _coast_tile(b):
+            k = (tuple(pts[0]), tuple(pts[-1]), len(pts))
+            if k not in seen:
+                seen.add(k)
+                out.append(LineString(pts))
+    return out
+
+
 def fetch_features(bbox, tile_filter=None, progress=None) -> Features:
     data = {"elements": _elements(bbox, tile_filter, progress)}
     buildings: list[Building] = []

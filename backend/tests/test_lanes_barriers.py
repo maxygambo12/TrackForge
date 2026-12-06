@@ -297,3 +297,56 @@ def test_dirt_roads_get_their_own_surface():
     gx = roads[UNPAVED_KEY].arrays()[0]
     assert gx[:, 0].min() > 140  # the gravel mesh covers the dirt section only
     assert "KEY=GRAVEL" in SURFACES_INI and gravel_road().size == (512, 1024)
+
+
+def test_left_hand_traffic_mirrors_signs_signals_and_stop_lines():
+    from app.pipeline.furniture import build_furniture, speed_sign_spots
+
+    road = _line(0, 4000, kind="main")
+    road.speed = np.where(road.xy[:, 0] < 2000, 30.0, 50.0)
+    net = Network([road], road, [])
+    for left in (False, True):
+        for p, f, v in speed_sign_spots(net, left_hand=left):
+            travel = -f
+            kerb_y = 1 if (travel[0] > 0) == left else -1  # heading +x: right is -y, left is +y
+            assert np.sign(p[1]) == kerb_y
+    model = G.TerrainModel(lambda xy: np.zeros(len(xy)), road_samples(net))
+    stop = [(1000.0, 0.0, "stop", {"highway": "stop", "direction": "forward"})]  # traffic heading +x
+    r, _, _ = build_furniture(net, model, stop, lamps_auto=False, left_hand=False)
+    l, _, _ = build_furniture(net, model, stop, lamps_auto=False, left_hand=True)
+    ry, ly = r["zebra"].arrays()[0][:, 1], l["zebra"].arrays()[0][:, 1]
+    assert ry.max() <= 0 and ly.min() >= 0  # the stop line across the approaching lane: right / left half
+    rs, ls = r["poles"].arrays()[0][:, 1], l["poles"].arrays()[0][:, 1]
+    assert rs.mean() < 0 < ls.mean()  # and the sign on the kerb side
+
+
+def test_country_lookup_falls_back_offline(tmp_path, monkeypatch):
+    from app.services import country as C
+
+    monkeypatch.setattr(C, "CACHE", tmp_path)
+    assert C.country_at(-0.12, 51.5, online=False)["left_hand"]  # London
+    assert C.country_at(139.7, 35.68, online=False)["iso"] == "JP"
+    assert not C.country_at(2.35, 48.86, online=False)["left_hand"]  # Paris
+
+
+def test_implicit_speed_limit_codes():
+    from app.pipeline.network import speed_from_tags
+
+    assert speed_from_tags({"maxspeed": "50"}) == (50.0, "km/h")
+    assert speed_from_tags({"maxspeed": "FR:rural"}) == (80.0, "km/h")
+    assert speed_from_tags({"maxspeed:type": "GB:nsl_single"}) == (60.0, "mph")
+    assert speed_from_tags({"source:maxspeed": "BE-VLG:rural"}) == (70.0, "km/h")
+    assert speed_from_tags({"zone:maxspeed": "DE:urban"}) == (50.0, "km/h")
+    assert speed_from_tags({"source:maxspeed": "DE:zone30"}) == (30.0, "km/h")
+    assert speed_from_tags({"maxspeed": "none"}) is None and speed_from_tags({}) is None
+    assert speed_from_tags({"maxspeed": "XX:rural"}) is None  # unknown country: no guess
+
+
+def test_yellow_centre_lines():
+    from app.pipeline.textures import asphalt
+
+    a = np.asarray(asphalt(lanes=2, yellow_centre=True)).astype(int)
+    b = np.asarray(asphalt(lanes=2)).astype(int)
+    centre = slice(250, 262)
+    yellowish = lambda im: ((im[:100, centre, 0] - im[:100, centre, 2]) > 80).mean()  # noqa: E731
+    assert yellowish(a) > 0.2 and yellowish(b) < 0.01

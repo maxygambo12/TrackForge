@@ -6,7 +6,8 @@ maxspeed: wherever the limit changes along a road, where you turn into a road wh
 differs from the one you leave, and as a repeater every REPEAT_M along the route.
 
 Everything is placed relative to the nearest modelled road: poles stand just beyond the
-shoulder, signal heads and signs face the traffic they control (right-hand traffic),
+shoulder, signal heads and signs face the traffic they control (on the kerb side: right, or left
+in left-hand-traffic countries),
 zebra stripes lie across the carriageway.
 """
 from __future__ import annotations
@@ -114,18 +115,20 @@ def speed_from_sign(tags: dict):
     return None
 
 
-def speed_sign_spots(net: Network):
+def speed_sign_spots(net: Network, left_hand: bool = False):
     """[(xy, facing, value)] speed limit signs implied by the roads' maxspeed: changes along a
-    road, turning into a road with a different limit, and repeaters along the route."""
+    road, turning into a road with a different limit, and repeaters along the route. Signs
+    stand on the kerb side: the right, or the left where traffic keeps left."""
     spots = []
+    ks = -1.0 if left_hand else 1.0
 
     def add(ln, i, forward, value):
         if not np.isfinite(value):
             return
         t = tangents(ln.xy, ln.closed)[i]
         travel = t if forward else -t
-        right = np.array([travel[1], -travel[0]])
-        p = ln.xy[i] + right * (ln.hw[i] + SHOULDER + 0.6)
+        kerb = ks * np.array([travel[1], -travel[0]])
+        p = ln.xy[i] + kerb * (ln.hw[i] + SHOULDER + 0.6)
         spots.append((p, -travel, float(value)))
 
     def at_dist(ln, i, d):
@@ -244,7 +247,8 @@ class _RoadIndex:
 
 # ------------------------------------------------------------------ main
 
-def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_style: bool = False, lamps_out=None):
+def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_style: bool = False, lamps_out=None,
+                    left_hand: bool = False):
     """items: [(x, y, kind, tags)] in ENU. Returns ({material: MeshBuilder}, counts, sign atlas
     image): the atlas holds a face for every speed limit used."""
     meshes = {k: MeshBuilder() for k in ("poles", "heads", "signs", "zebra", "lamps", "lamp_glow")}
@@ -253,6 +257,7 @@ def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_styl
     if not net.lines:
         return meshes, counts, tex_signs((), us_style)
     roads = _RoadIndex(net)
+    ks = -1.0 if left_hand else 1.0  # kerb side: +1 right-hand traffic, -1 left-hand
 
     def ground(p):
         return float(model.height(np.asarray([p], float))[0])
@@ -277,12 +282,13 @@ def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_styl
             continue
         if tags.get("direction") in ("forward", "backward"):
             travel = t if tags["direction"] == "forward" else -t
-        else:  # the side of the road it stands on tells the direction (right-hand traffic)
-            travel = t if np.dot(p - rp, np.array([-t[1], t[0]])) < 0 else -t
-        right = np.array([travel[1], -travel[0]])
-        speed_spots.append((rp + right * (hw + SHOULDER + 0.6), -travel, v[0]))
+        else:  # the side of the road it stands on tells the direction (signs are on the kerb side)
+            on_left = np.dot(p - rp, np.array([-t[1], t[0]])) > 0
+            travel = t if on_left == left_hand else -t
+        kerb = ks * np.array([travel[1], -travel[0]])
+        speed_spots.append((rp + kerb * (hw + SHOULDER + 0.6), -travel, v[0]))
     mapped = cKDTree(np.array([sp[0] for sp in speed_spots])) if speed_spots else None
-    for p, face, v in speed_sign_spots(net):
+    for p, face, v in speed_sign_spots(net, left_hand):
         if mapped is None or mapped.query(p)[0] > 60:
             speed_spots.append((p, face, v))
     kept = []  # one sign per spot and direction
@@ -308,8 +314,8 @@ def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_styl
         nrm = np.array([-t[1], t[0]])
         edge = hw + SHOULDER + 0.6
         if kind == "traffic_signals":
-            # one pole per direction, on the right of approaching traffic, head facing it
-            for side, face in ((-1, -t), (1, t)):
+            # one pole per direction, on the kerb side of approaching traffic, head facing it
+            for side, face in ((-ks, -t), (ks, t)):
                 q = rp + nrm * side * edge
                 g = pole(q, 3.6)
                 head_c = q + face * 0.18
@@ -319,7 +325,7 @@ def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_styl
         elif kind in ("stop", "give_way", "bus_stop"):
             fwd = tags.get("direction") == "backward"
             face = t if fwd else -t  # sign faces traffic heading along -face
-            side = 1 if fwd else -1
+            side = (1 if fwd else -1) * ks
             q = rp + nrm * side * edge
             g = pole(q, 2.6 if kind != "bus_stop" else 2.8)
             u0 = {"stop": 0, "give_way": 1, "bus_stop": 2}[kind] / n_slots
@@ -327,7 +333,7 @@ def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_styl
             counts["bus_stops" if kind == "bus_stop" else "signs"] += 1
             if kind != "bus_stop" and d < hw + 1:  # the node sits on the road: paint the line
                 travel = -face
-                right = np.array([travel[1], -travel[0]])
+                right = ks * np.array([travel[1], -travel[0]])  # the approaching lane's side
                 z = rh + 0.012
                 if kind == "stop":  # solid bar across the approaching lane(s)
                     segs = [(0.15, hw - 0.3)]

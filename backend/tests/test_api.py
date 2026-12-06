@@ -39,7 +39,11 @@ def test_unknown_map_404(client):
 def test_slugify():
     assert jobs.slugify("Col de Turini!") == "col_de_turini"
     assert jobs.slugify("Nürburg-Ring 2") == "nurburg_ring_2"
-    assert jobs.slugify("!!!") == "track"
+    assert jobs.slugify("") == "track"
+    tokyo, moscow = jobs.slugify("東京サーキット"), jobs.slugify("Москва")
+    assert tokyo.startswith("track_") and moscow.startswith("track_") and tokyo != moscow  # no collisions
+    assert jobs.slugify("東京サーキット") == tokyo  # stable
+    assert tokyo == "track_" + jobs._fnv1a("東京サーキット")
     with pytest.raises(ValueError):
         jobs.build_dir("../evil")
 

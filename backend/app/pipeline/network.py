@@ -111,6 +111,71 @@ def parse_maxspeed(v) -> tuple[float, str] | None:
     return (x, unit) if 3 <= x <= 160 else None
 
 
+# implicit limits: OSM codes like "FR:rural" (in maxspeed, maxspeed:type, source:maxspeed or
+# zone:maxspeed) -> the country's statutory default
+_K, _M = "km/h", "mph"
+IMPLICIT_SPEEDS = {
+    "AT": {"urban": (50, _K), "rural": (100, _K), "trunk": (100, _K), "motorway": (130, _K)},
+    "BE": {"urban": (50, _K), "motorway": (120, _K)}, "BE-VLG": {"rural": (70, _K)}, "BE-WAL": {"rural": (90, _K)},
+    "BE-BRU": {"urban": (30, _K), "rural": (70, _K)},
+    "CH": {"urban": (50, _K), "rural": (80, _K), "trunk": (100, _K), "motorway": (120, _K)},
+    "CZ": {"urban": (50, _K), "rural": (90, _K), "trunk": (110, _K), "motorway": (130, _K)},
+    "DE": {"urban": (50, _K), "rural": (100, _K)},
+    "DK": {"urban": (50, _K), "rural": (80, _K), "motorway": (130, _K)},
+    "ES": {"urban": (50, _K), "rural": (90, _K), "trunk": (100, _K), "motorway": (120, _K)},
+    "FI": {"urban": (50, _K), "rural": (80, _K), "motorway": (120, _K)},
+    "FR": {"urban": (50, _K), "rural": (80, _K), "trunk": (110, _K), "motorway": (130, _K)},
+    "GB": {"nsl_single": (60, _M), "nsl_dual": (70, _M), "motorway": (70, _M), "nsl_restricted": (30, _M)},
+    "GR": {"urban": (50, _K), "rural": (90, _K), "motorway": (130, _K)},
+    "HR": {"urban": (50, _K), "rural": (90, _K), "motorway": (130, _K)},
+    "HU": {"urban": (50, _K), "rural": (90, _K), "trunk": (110, _K), "motorway": (130, _K)},
+    "IE": {"urban": (50, _K), "rural": (80, _K), "national": (100, _K), "motorway": (120, _K)},
+    "IT": {"urban": (50, _K), "rural": (90, _K), "trunk": (110, _K), "motorway": (130, _K)},
+    "LU": {"urban": (50, _K), "rural": (90, _K), "motorway": (130, _K)},
+    "NL": {"urban": (50, _K), "rural": (80, _K), "motorway": (100, _K)},
+    "NO": {"urban": (50, _K), "rural": (80, _K)},
+    "PL": {"urban": (50, _K), "rural": (90, _K), "expressway": (120, _K), "motorway": (140, _K)},
+    "PT": {"urban": (50, _K), "rural": (90, _K), "trunk": (100, _K), "motorway": (120, _K)},
+    "RO": {"urban": (50, _K), "rural": (90, _K), "trunk": (100, _K), "motorway": (130, _K)},
+    "RU": {"urban": (60, _K), "rural": (90, _K), "motorway": (110, _K)},
+    "SE": {"urban": (50, _K), "rural": (70, _K), "motorway": (110, _K)},
+    "SI": {"urban": (50, _K), "rural": (90, _K), "trunk": (110, _K), "motorway": (130, _K)},
+    "SK": {"urban": (50, _K), "rural": (90, _K), "motorway": (130, _K)},
+    "UA": {"urban": (50, _K), "rural": (90, _K), "motorway": (130, _K)},
+}
+
+
+def _implicit_speed(code) -> tuple[float, str] | None:
+    """"FR:rural" / "BE-VLG:rural" / "GB:nsl_single" -> (number, unit), or None."""
+    if not code or ":" not in str(code):
+        return None
+    region, kind = str(code).split(";")[0].strip().split(":", 1)
+    kind = kind.strip().lower()
+    for key in (region.upper(), region.upper().split("-")[0]):
+        hit = IMPLICIT_SPEEDS.get(key, {}).get(kind)
+        if hit:
+            return float(hit[0]), hit[1]
+    return None
+
+
+def speed_from_tags(tags: dict) -> tuple[float, str] | None:
+    """A way's speed limit: maxspeed as a number, else the statutory default its codes imply
+    (maxspeed=FR:rural, maxspeed:type / source:maxspeed / zone:maxspeed=DE:urban, ...)."""
+    v = tags.get("maxspeed")
+    got = parse_maxspeed(v) or _implicit_speed(v)
+    if got:
+        return got
+    for k in ("maxspeed:type", "source:maxspeed", "zone:maxspeed"):
+        got = _implicit_speed(tags.get(k))
+        if got:
+            return got
+        if tags.get(k) and ":zone" in str(tags[k]).lower():  # e.g. DE:zone30
+            got = parse_maxspeed(tags[k])
+            if got:
+                return got
+    return None
+
+
 def is_oneway(tags: dict) -> bool:
     """OSM one-way (motorways and roundabouts are one-way unless tagged otherwise)."""
     ow = tags.get("oneway")
@@ -409,7 +474,7 @@ def road_mode(path_lonlat, ways: list[Way], proj: LocalProjection, hm: Heightmap
         tags = [vw[m].tags for m in match]
         hw = np.array([half_width_from_tags(t) for t in tags])
         key = np.array([min(lanes_from_tags(t), MAX_LANES) * 2 + int(is_oneway(t)) for t in tags])
-        sp = [parse_maxspeed(t.get("maxspeed")) for t in tags]
+        sp = [speed_from_tags(t) for t in tags]
         unp = np.array([int(is_unpaved(t)) for t in tags])
     else:
         hw, key = np.full(len(xy), 3.5), np.full(len(xy), 4)
@@ -685,8 +750,8 @@ def _network_lines(poly, ways: list[Way], proj: LocalProjection, hm: Heightmap, 
             ln = RoadLine(rs, np.zeros(len(rs)), hw, kind=kind, name=tags.get("name", ""), ends=tuple(keys),
                           lit=tags.get("lit") in ("yes", "24/7", "automatic", "sunset-sunrise"),
                           lanes=np.full(len(rs), lanes_from_tags(tags)), oneway=np.full(len(rs), is_oneway(tags)),
-                          speed=np.full(len(rs), (parse_maxspeed(tags.get("maxspeed")) or (np.nan,))[0]),
-                          speed_unit=(parse_maxspeed(tags.get("maxspeed")) or (0, "km/h"))[1],
+                          speed=np.full(len(rs), (speed_from_tags(tags) or (np.nan,))[0]),
+                          speed_unit=(speed_from_tags(tags) or (0, "km/h"))[1],
                           unpaved=np.full(len(rs), is_unpaved(tags)))
             ln.h_dem = _sample_h(hm, proj, rs)
             ln.h = smooth_heights(ln.h_dem, ln.s, False)  # provisional; the solver refines it

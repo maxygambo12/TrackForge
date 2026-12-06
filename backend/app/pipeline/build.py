@@ -22,10 +22,11 @@ from ..export.exporter import get_exporter
 from ..export.preview import write_glb
 from ..geo.projection import LocalProjection, enu_to_ac
 from ..services import geocode
+from ..services.country import country_at
 from ..services.elevation import load_heightmap
-from ..services.imagery import load_satellite, tile_source as imagery_tile_source, token as imagery_token
+from ..services.imagery import load_satellite, load_sentinel, tile_source as imagery_tile_source, token as imagery_token
 from ..services.lidar import providers_for as lidar_providers_for
-from ..services.osm_features import Building, Features, fetch_features
+from ..services.osm_features import Building, Features, fetch_coastlines, fetch_features
 from ..services.overture import fetch_buildings as fetch_overture_buildings
 from ..services.overpass import roads_in_bbox
 from ..services.tiles import tile_bounds
@@ -181,6 +182,10 @@ class Builder:
                 raise ValueError("Draw an area with at least three corners first.")
             sel = np.asarray(req.polygon, dtype=float)
         self.proj = LocalProjection.for_points(sel)
+        # which side of the road traffic keeps to (signs, signals, stop lines) and the country
+        self.country = {"iso": "", "left_hand": False, "source": "offline"} if self.offline else             country_at(float(sel[0][0]), float(sel[0][1]))
+        self.stats["country"] = self.country.get("iso") or "?"
+        self.stats["driving_side"] = "left" if self.country.get("left_hand") else "right"
         if req.mode == "road":
             line = LineString(self.proj.fwd_pts(sel))
             domain = line.buffer(float(req.width_m), quad_segs=8)
@@ -196,6 +201,8 @@ class Builder:
         # only download road tiles the corridor actually touches (long diagonal routes)
         dom_ll_poly = Polygon(self.proj.inv_pts(np.asarray(domain.buffer(80).exterior.coords)))
         dom_ll_prep = prep(dom_ll_poly)
+        self._bbox = bbox
+        self._tile_filter = lambda w, s, e, n: dom_ll_prep.intersects(box(w, s, e, n))
         ways = [] if self.offline else roads_in_bbox(
             bbox, max_tiles=400, tile_filter=lambda w, s, e, n: dom_ll_prep.intersects(box(w, s, e, n)))
         feats = None
@@ -247,7 +254,7 @@ class Builder:
 
         samples = road_samples(net)
         self.water = []
-        if opt.water and feats is not None and feats.water:
+        if opt.water and (feats is not None and feats.water or not self.offline):
             natural = self._water(feats, natural, net, domain)
         model = G.TerrainModel(natural, samples)
         self.model = model
@@ -265,9 +272,9 @@ class Builder:
 
             def need(z, x, y):
                 return dom_ll.intersects(box(*tile_bounds(z, x, y)))
+            problem = None
             if not imagery_token():
-                self.progress("terrain", 0.8, "No MAPBOX_TOKEN set; using procedural grass")
-                self.warnings.append("No MAPBOX_TOKEN set: terrain uses a procedural grass texture.")
+                problem = "No MAPBOX_TOKEN set"
             else:
                 try:
                     sat = load_satellite(bbox, progress=lambda f: self.p("terrain", 0.5 + 0.3 * f, "Downloading satellite imagery"),
@@ -275,9 +282,24 @@ class Builder:
                 except BuildCancelled:
                     raise
                 except Exception as ex:
-                    msg = f"Satellite imagery unavailable ({ex}); using procedural grass"
+                    problem = f"Mapbox imagery unavailable ({ex})"
+            if sat is None:  # keyless fallback: 10 m Sentinel-2 imagery, worldwide
+                try:
+                    sat = load_sentinel(bbox, progress=lambda f: self.p(
+                        "terrain", 0.5 + 0.3 * f, "Downloading Sentinel-2 imagery (10 m)"), tile_filter=need)
+                    self.sat_coarse = True
+                    self.stats["imagery"] = "Sentinel-2 cloudless 2017 (EOX, CC BY 4.0)"
+                    self.warnings.append(f"{problem or 'Mapbox imagery unavailable'}: the ground uses 10 m "
+                                         "Sentinel-2 imagery instead (add a Mapbox token for sharp imagery).")
+                except BuildCancelled:
+                    raise
+                except Exception as ex:
+                    sat = None
+                    msg = f"{problem or 'Satellite imagery unavailable'}; Sentinel-2 failed too ({ex}): procedural grass"
                     self.progress("terrain", 0.8, msg)
                     self.warnings.append(msg)
+            else:
+                self.stats["imagery"] = "Mapbox satellite"
         self.terrain_materials = []
         self.sat_tiles = []
         tnrm = vertex_normals(tpos, ttri)
@@ -316,8 +338,10 @@ class Builder:
                     for ln in net.lines if ln.unpaved is not None), 0)
                 continue
             lanes, oneway = key // 2, bool(key % 2)
-            mat = f"road_asphalt_{lanes}{'o' if oneway else ''}"
-            self.material(mat, f"asphalt_{lanes}{'o' if oneway else ''}.dds", TX.asphalt(lanes=lanes, oneway=oneway),
+            yc = not oneway and self.country.get("iso", "") in YELLOW_CENTRE
+            tag = f"{lanes}{'o' if oneway else ''}{'y' if yc else ''}"
+            mat = f"road_asphalt_{tag}"
+            self.material(mat, f"asphalt_{tag}.dds", TX.asphalt(lanes=lanes, oneway=oneway, yellow_centre=yc),
                           ksAmbient=0.4, ksDiffuse=0.45)
             pos, uv, nrm, idx = mb.arrays()
             self.add_mesh(f"1ROAD_surface_{lanes}{'o' if oneway else ''}", mat, pos, uv, idx, nrm, cast_shadows=False)
@@ -434,7 +458,7 @@ class Builder:
         """Water bodies (self.water) and the ground function with their beds carved."""
         from . import water as W
         polys = []
-        for g in feats.water:
+        for g in (feats.water if feats is not None else []):
             if isinstance(g, tuple):  # river centre line + width
                 line, width = g
                 ln = LineString(self.proj.fwd_pts(np.asarray(line.coords)))
@@ -443,13 +467,36 @@ class Builder:
                 p = Polygon(self.proj.fwd_pts(np.asarray(g.exterior.coords)),
                             [self.proj.fwd_pts(np.asarray(r.coords)) for r in g.interiors])
                 polys.append(p if p.is_valid else p.buffer(0))
+        keep_out = G_road_band(net, G.SHOULDER + 3.0)
         try:
-            self.water = W.water_bodies(polys, natural, keep_out=G_road_band(net, G.SHOULDER + 3.0), domain=domain)
+            self.water = W.water_bodies(polys, natural, keep_out=keep_out, domain=domain) if polys else []
         except Exception as ex:
             self.warnings.append(f"Water skipped: {ex}")
             self.water = []
+        # the sea: OSM only draws coastlines, so fill the sea side of them (only near sea level)
+        if not self.offline and self._near_sea_level(natural, domain):
+            try:
+                coast_ll = fetch_coastlines(self._bbox, tile_filter=self._tile_filter)
+                coast = [LineString(self.proj.fwd_pts(np.asarray(c.coords))) for c in coast_ll]
+                sea = W.sea_bodies(coast, domain, keep_out=keep_out)
+                if self.water:  # lakes / harbour basins already mapped stay as they are
+                    lakes = unary_union([w.poly for w in self.water])
+                    sea = [w for w in sea if w.poly.difference(lakes).area > W.MIN_AREA]
+                self.water += sea
+                self.stats["sea_areas"] = len(sea)
+            except Exception as ex:
+                self.warnings.append(f"Sea skipped: {ex}")
         self.stats["water_bodies"] = len(self.water)
         return W.carve(natural, self.water)
+
+    def _near_sea_level(self, natural, domain, below=30.0):
+        """Any ground within the selection below `below` m (else no sea can be in it)."""
+        x0, y0, x1, y1 = domain.bounds
+        step = max(50.0, np.sqrt((x1 - x0) * (y1 - y0) / 4000))
+        gx, gy = np.meshgrid(np.arange(x0, x1, step), np.arange(y0, y1, step))
+        P = np.column_stack([gx.ravel(), gy.ravel()])
+        P = P[shapely.contains_xy(domain, P[:, 0], P[:, 1])]
+        return bool(len(P)) and float(np.min(natural(P))) < below
 
     def _grid_cache(self):
         """Per-build store of processed LiDAR tiles shared by the ground and objects passes."""
@@ -477,6 +524,9 @@ class Builder:
         except Exception as ex:
             self.warnings.append(f"LiDAR ground skipped: {ex}")
             return hm
+        self._failed_providers = set(lhm.failed)  # don't wait on them again for buildings / trees
+        for e in lhm.errors:  # a survey's server failed: say so (the build used coarse ground there)
+            self.warnings.append(f"LiDAR ground partly unavailable, used the worldwide elevation there: {e}")
         if not lhm.tiles:
             return hm
         self.stats["terrain_source"] = ", ".join(sorted(lhm.used, key=lambda n: -lhm.used[n])) + " (1 m LiDAR ground)"
@@ -494,6 +544,7 @@ class Builder:
         except Exception as ex:
             self.warnings.append(f"LiDAR coverage lookup failed: {ex}")
             return None
+        providers = [p for p in providers if p.name not in getattr(self, "_failed_providers", set())]
         if not providers:
             return None
         self.p("objects", 0.02, "Measuring buildings and trees from LiDAR")
@@ -705,10 +756,14 @@ class Builder:
                 x, y = self.proj.fwd(lon, lat)
                 if domain.contains(Point(float(x), float(y))):
                     items.append((float(x), float(y), kind, tags))
-            # US-style signs where limits are in mph on the American side of the Atlantic
-            us = net.main.speed_unit == "mph" and float(self.proj.inv_pts(net.main.xy[:1])[0][0]) < -30
+            # US-style (rectangular) speed signs in the US and its territories; elsewhere round
+            # ones. Without a known country: mph on the American side of the Atlantic.
+            iso = self.country.get("iso", "")
+            us = iso in US_STYLE if iso else (net.main.speed_unit == "mph"
+                                               and float(self.proj.inv_pts(net.main.xy[:1])[0][0]) < -30)
             lamps = []
-            fm, counts, atlas = build_furniture(net, model, items, us_style=us, lamps_out=lamps)
+            fm, counts, atlas = build_furniture(net, model, items, us_style=us, lamps_out=lamps,
+                                                left_hand=bool(self.country.get("left_hand")))
             self.lamps = lamps
             mats = {"poles": ("street_metal", "metal.dds", F.tex_metal(), False),
                     "lamps": ("street_metal", "metal.dds", F.tex_metal(), False),
@@ -730,7 +785,7 @@ class Builder:
 
     def _roofs(self, rflat: MeshBuilder, rpitch: MeshBuilder):
         """Roofs show the real roof from the satellite photo when imagery is available."""
-        if self.sat is not None and self.sat_tiles:
+        if self.sat is not None and self.sat_tiles and not getattr(self, "sat_coarse", False):
             parts = [mb.arrays() for mb in (rflat, rpitch) if not mb.empty()]
             if not parts:
                 return
@@ -963,6 +1018,10 @@ class FlatHeightmap:
         return np.zeros(np.shape(lon))
 
 
+# countries where the line between opposing traffic is yellow
+YELLOW_CENTRE = {"US", "CA", "MX", "PR", "GU", "VI", "AS", "MP", "BR", "AR", "CL", "CO", "PE", "EC", "VE", "UY", "PY",
+                 "BO", "CR", "PA", "GT", "HN", "SV", "NI", "DO", "KR", "NO", "FI", "IS"}
+US_STYLE = {"US", "PR", "GU", "VI", "AS", "MP", "UM"}  # rectangular "SPEED LIMIT" signs
 SOLID_TREES_M = 40.0  # trunks this close to a road centreline have collision
 
 

@@ -43,10 +43,19 @@ def _to_native(epsg):
     return pyproj.Transformer.from_crs(4326, epsg, always_xy=True)
 
 
-def _http(url, params=None, timeout=120):
+BACKOFF = (5, 15, 30, 60)  # s: waits after "too many requests" / "busy" replies
+
+
+def _http(url, params=None, timeout=120, backoff=BACKOFF):
+    """GET with retries. Rate limits (429) and busy servers (502/503/504) are waited out with a
+    growing pause (or the server's Retry-After); other network errors are retried quickly."""
+    import time
+
     import requests
     last = None
-    for _ in range(3):
+    waits = list(backoff)
+    quick = 2
+    while True:
         try:
             r = requests.get(url, params=params, timeout=timeout, headers=UA)
             if r.status_code == 200:
@@ -54,9 +63,19 @@ def _http(url, params=None, timeout=120):
             if r.status_code in (400, 404):
                 return None
             last = f"HTTP {r.status_code}"
+            if r.status_code in (429, 502, 503, 504) and waits:
+                ra = r.headers.get("Retry-After", "")
+                time.sleep(min(float(ra), 120.0) if ra.replace(".", "", 1).isdigit() else waits[0])
+                waits.pop(0)
+                continue
         except requests.RequestException as ex:
             last = type(ex).__name__
-    raise IOError(f"height grid download failed ({last}): {url.split('?')[0]}")
+        if quick <= 0:
+            break
+        quick -= 1
+    raise IOError(f"height grid download failed ({last}"
+                  + ("; the server is limiting requests, try again later" if last == "HTTP 429" else "")
+                  + f"): {url.split('?')[0]}")
 
 
 def _clean(a, nodata=None):

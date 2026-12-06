@@ -129,3 +129,21 @@ def test_tile_grids_are_shared_between_passes(tmp_path):
     assert np.allclose(hm1.sample(lon, lat), hm2.sample(lon, lat), atol=1e-4)
     cache.clear()
     assert not (tmp_path / "tiles").exists()
+
+
+def test_sea_is_on_the_right_of_the_coastline():
+    dom = box(0, -300, 1000, 300)
+    coast = [LineString([(-50, 20), (300, 0), (700, 40), (1050, 10)])]  # heading east: sea to the south
+    sea = W.sea_polygons(coast, dom)
+    assert len(sea) == 1
+    s = sea[0]
+    assert s.contains(shapely.Point(500, -200)) and not s.contains(shapely.Point(500, 200))
+    assert abs(s.area - 1000 * 300) < 0.1 * 1000 * 300
+    road = LineString([(0, -100), (1000, -100)]).buffer(5)  # a causeway out to sea
+    bodies = W.sea_bodies(coast, dom, keep_out=road)
+    assert all(not b.poly.intersects(road.buffer(-0.01)) for b in bodies)
+    assert all(np.allclose(b.level, W.SEA_LEVEL) for b in bodies)
+    # reversed line: the sea is now north
+    rev = [LineString(list(coast[0].coords)[::-1])]
+    assert W.sea_polygons(rev, dom)[0].contains(shapely.Point(500, 200))
+    assert W.sea_polygons([LineString([(0, 1000), (100, 1000)])], dom) == []  # no coast here

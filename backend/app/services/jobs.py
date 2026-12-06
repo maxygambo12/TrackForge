@@ -17,10 +17,22 @@ from ..pipeline.build import STEPS, BuildCancelled, Builder, BuildRequest, reque
 from .installer import MARKER, is_installed
 
 
+def _fnv1a(s: str) -> str:
+    h = 0x811C9DC5
+    for byte in s.encode("utf-8"):
+        h = ((h ^ byte) * 0x01000193) & 0xFFFFFFFF
+    return f"{h:08x}"
+
+
 def slugify(s: str) -> str:
-    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
-    s = re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")[:48]
-    return s or "track"
+    """Folder id from a track name. Names in non-Latin scripts (東京, Москва, ...) have no
+    ASCII letters, so they get track_<hash of the name> instead of all sharing "track" (where
+    each build would overwrite the last). Matches the frontend's slugify."""
+    slug = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    slug = re.sub(r"[^a-z0-9]+", "_", slug.lower()).strip("_")[:48]
+    if slug:
+        return slug
+    return f"track_{_fnv1a(s.strip())}" if s.strip() else "track"
 
 
 def build_dir(track_id: str) -> Path:

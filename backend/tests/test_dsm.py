@@ -124,3 +124,27 @@ def test_a_service_that_is_down_is_skipped_quickly():
     dom = box(0, 0, 3000, 600)  # 5 tiles
     _, _, covered, used = R.lidar_buildings_and_trees([down, real], dom, proj)
     assert used == {"real": 5} and _Down.calls == 2
+
+
+def test_rate_limits_are_waited_out(monkeypatch):
+    import requests
+
+    calls = []
+
+    class R:
+        def __init__(self, code):
+            self.status_code, self.headers, self.content = code, {}, b"ok"
+
+    seq = [429, 429, 200]
+    monkeypatch.setattr(requests, "get", lambda *a, **k: (calls.append(1), R(seq[len(calls) - 1]))[1])
+    slept = []
+    monkeypatch.setattr("time.sleep", lambda s: slept.append(s))
+    assert dsm._http("http://x", backoff=(1, 2, 3)) == b"ok"
+    assert slept == [1, 2]
+    calls.clear(); slept.clear()
+    seq = [429] * 10
+    try:
+        dsm._http("http://x", backoff=(1, 2))
+        raise AssertionError("should fail")
+    except IOError as ex:
+        assert "limiting requests" in str(ex)

@@ -72,6 +72,57 @@ def water_bodies(polys_enu, natural, keep_out=None, domain=None):
     return out
 
 
+SEA_LEVEL = 0.0  # m: the elevation data (and the datum-matched LiDAR ground) is relative to it
+
+
+def sea_polygons(coast_enu, domain):
+    """Parts of domain that are sea, from coastline lines (land on the left, sea on the right).
+    The domain is cut along the coastlines and each piece is classified by which side of the
+    nearest coastline it lies on."""
+    from shapely.ops import polygonize, unary_union
+
+    lines = [c for c in coast_enu if c.length > 0 and c.intersects(domain)]
+    if not lines:
+        return []
+    cut = unary_union([domain.boundary] + [c.intersection(domain.buffer(1.0)) for c in lines])
+    faces = [f for f in polygonize(cut) if f.area > 1.0 and domain.contains(f.representative_point())]
+    sea = []
+    for f in faces:
+        p = f.representative_point()
+        # nearest coastline segment and its direction
+        best = None
+        for c in lines:
+            d = c.distance(p)
+            if best is None or d < best[0]:
+                best = (d, c)
+        c = best[1]
+        t = c.project(p)
+        a = np.asarray(c.interpolate(max(t - 1.0, 0.0)).coords[0])
+        b = np.asarray(c.interpolate(min(t + 1.0, c.length)).coords[0])
+        q = np.asarray(c.interpolate(t).coords[0])
+        tan = b - a
+        rel = np.asarray(p.coords[0]) - q
+        if tan[0] * rel[1] - tan[1] * rel[0] < 0:  # right of the coastline: sea
+            sea.append(f)
+    return sea
+
+
+def sea_bodies(coast_enu, domain, keep_out=None):
+    """[WaterBody] for the sea within domain, flat at SEA_LEVEL."""
+    out = []
+    for p in sea_polygons(coast_enu, domain):
+        if keep_out is not None:
+            p = p.difference(keep_out)
+        for g in getattr(p, "geoms", [p]):
+            if g.geom_type == "Polygon" and g.area >= MIN_AREA:
+                a, b, c, d = g.bounds
+                x0, y0 = a - 40.0, b - 40.0
+                nx = int(np.ceil((c + 40.0 - x0) / CELL))
+                ny = int(np.ceil((d + 40.0 - y0) / CELL))
+                out.append(WaterBody(g, x0, y0, np.full((ny, nx), SEA_LEVEL)))
+    return out
+
+
 def _river_like(p) -> bool:
     """Long and narrow (a river or canal), as opposed to a pond or lake."""
     r = p.minimum_rotated_rectangle

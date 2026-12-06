@@ -51,3 +51,28 @@ def tile_source():
         return None
     url = "https://api.mapbox.com/styles/v1/mapbox/satellite-v9/tiles/512/{z}/{x}/{y}?access_token=" + tk
     return (lambda z, x, y: url.format(z=z, x=x, y=y)), CACHE, "jpg", TILE
+
+
+# Keyless fallback: Sentinel-2 cloudless 2017 by EOX (10 m, worldwide, CC BY 4.0; the later
+# editions are non-commercial only). Coarser than Mapbox, but real colours: deserts, snow,
+# fields, towns and water instead of one procedural grass.
+S2_URL = "https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless-2017_3857/default/g/{z}/{y}/{x}.jpg"
+S2_CACHE = CACHE_DIR / "s2cloudless_2017"
+S2_TILE = 256
+S2_ZOOM = 14  # ~9.5 m per pixel at the equator: the imagery's own resolution
+
+
+def load_sentinel(bbox, progress=None, max_px: int = 16384, tile_filter=None) -> Mosaic:
+    w, s, e, n = bbox
+    pad = 0.002
+    bb = (w - pad, s - pad, e + pad, n + pad)
+    z = S2_ZOOM
+    while z > 9:
+        tx0, ty0, tx1, ty1 = tile_range(bb, z, S2_TILE)
+        if max(tx1 - tx0 + 1, ty1 - ty0 + 1) * S2_TILE <= max_px:
+            break
+        z -= 1
+    return build_mosaic(
+        bb, z, lambda z, x, y: S2_URL.format(z=z, x=x, y=y), S2_CACHE, "jpg",
+        tile_size=S2_TILE, progress=progress, fill=(70, 90, 60), workers=4, tile_filter=tile_filter,
+    )

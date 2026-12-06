@@ -407,10 +407,12 @@ class LidarHeightmap:
     coverage ends. Each survey's vertical datum is matched to the coarse data by its median
     difference, so heights stay continuous across coverage edges and between countries."""
 
-    def __init__(self, base, proj, tiles, used=None):
+    def __init__(self, base, proj, tiles, used=None, errors=None):
         self.base, self.proj, self.tiles = base, proj, tiles  # {(tx, ty): (ground, weight)}
         self.mosaic = getattr(base, "mosaic", None)
         self.used = used or {}
+        self.errors = errors or []  # providers that failed (reported as build warnings)
+        self.failed = [e.split(": ", 1)[0] for e in self.errors]  # their names
 
     def lidar_fraction(self, lon, lat):
         e, n = self.proj.fwd(np.asarray(lon, float), np.asarray(lat, float))
@@ -458,7 +460,7 @@ def lidar_ground(providers, domain, proj, base, progress=None, min_share=0.5, gr
     if not isinstance(providers, (list, tuple)):
         providers = [providers]
     tiles = tiles_over(domain)
-    got, fails, diffs = {}, {}, {}
+    got, fails, diffs, errs = {}, {}, {}, {}
     nx = ny = int((TILE + 2 * MARGIN) / CELL)
     for k, (tx, ty) in enumerate(tiles):
         x0, y0 = tx - MARGIN, ty - MARGIN
@@ -471,8 +473,9 @@ def lidar_ground(providers, domain, proj, base, progress=None, min_share=0.5, gr
                 if not prov.covers(area_ll):
                     continue
                 r = _cached_tile_grids(grid_cache, prov, area_ll, proj, x0, y0, nx, ny)
-            except (IOError, OSError):
+            except (IOError, OSError) as ex:
                 fails[prov.name] = fails.get(prov.name, 0) + 1
+                errs.setdefault(prov.name, str(ex))
                 continue
             if r is not None and r[1] >= min_share:
                 valid = ndi.maximum_filter(r[3].astype(np.uint8), size=7) > 0
@@ -480,8 +483,9 @@ def lidar_ground(providers, domain, proj, base, progress=None, min_share=0.5, gr
                 break
         if progress:
             progress((k + 1) / len(tiles))
+    errors = [f"{n}: {e}" for n, e in errs.items()]
     if not got:
-        return LidarHeightmap(base, proj, {})
+        return LidarHeightmap(base, proj, {}, errors=errors)
     # datum: median of (coarse - laser) per provider over a sample of valid cells
     rng = np.random.default_rng(0)
     for (tx, ty), (name, ground, valid) in got.items():
@@ -514,7 +518,7 @@ def lidar_ground(providers, domain, proj, base, progress=None, min_share=0.5, gr
         w2 = weight[: ny - ny % step, : nx - nx % step].reshape(ny // step, step, nx // step, step).mean((1, 3))
         out[(tx, ty)] = (g2.astype(np.float32), w2.astype(np.float32))
         used[name] = used.get(name, 0) + 1
-    return LidarHeightmap(base, proj, out, used)
+    return LidarHeightmap(base, proj, out, used, errors=errors)
 
 
 def lidar_buildings_and_trees(providers, domain, proj, progress=None, min_share=0.5, footprints=None,

@@ -43,12 +43,24 @@ export function areaKm2(f: AreaFeature | null): number {
   return f ? turfArea(f) / 1e6 : 0;
 }
 
+/** FNV-1a (32-bit) of the UTF-8 bytes, as 8 hex digits. Matches the backend's _fnv1a. */
+function fnv1a(s: string): string {
+  let h = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(s)) {
+    h ^= byte;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
 export function slugify(s: string): string {
-  return s
+  const slug = s
     .normalize("NFKD")
     .replace(/[̀-ͯ]/g, "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 48);
+  // names in non-Latin scripts (東京, Москва, ...) have no ASCII letters: give each its own id
+  return slug || (s.trim() ? `track_${fnv1a(s.trim())}` : "");
 }

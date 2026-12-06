@@ -22,14 +22,17 @@ def _rgb(base, noise, amp) -> Image.Image:
     return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), "RGB")
 
 
-def asphalt(center_line: bool = True, lanes: int = 2, oneway: bool = False) -> Image.Image:
+def asphalt(center_line: bool = True, lanes: int = 2, oneway: bool = False, yellow_centre: bool = False) -> Image.Image:
     """Road surface across the full carriageway width (u 0..1), repeating every
     ROAD_TEX_LENGTH_M along it: solid edge lines, and a divider between every lane: dashed,
-    except the centre of a two-way road with 4+ lanes (solid). center_line=False: plain."""
+    except the centre of a two-way road with 4+ lanes (solid). center_line=False: plain.
+    yellow_centre: the line between opposing traffic is yellow (the Americas, Korea, Norway,
+    Finland, ...): dashed on two-lane roads, a double solid line on wider ones."""
     w, h = 512, 1024
     img = _rgb((68, 68, 70), _noise(h, w, 1, (1, 2, 8, 64), (0.4, 0.3, 0.2, 0.1)), 46)
     d = ImageDraw.Draw(img)
     white = (225, 225, 220)
+    yellow = (226, 178, 40)
     # solid edge lines (~0.15 m on a 7 m road)
     for u0 in (0.035, 0.945):
         d.rectangle([int(u0 * w), 0, int((u0 + 0.02) * w), h], fill=white)
@@ -38,7 +41,15 @@ def asphalt(center_line: bool = True, lanes: int = 2, oneway: bool = False) -> I
         dash = int(h * 4.5 / ROAD_TEX_LENGTH_M)  # 4.5 m dash, 7.5 m gap along a 12 m repeat
         for k in range(1, lanes):
             u = lo + (hi - lo) * k / lanes
-            solid = not oneway and lanes >= 4 and 2 * k == lanes
+            centre = not oneway and 2 * k == lanes  # between the two directions
+            solid = centre and lanes >= 4
+            if centre and yellow_centre:
+                if solid:  # double yellow
+                    for du in (-0.014, 0.014):
+                        d.rectangle([int((u + du - 0.006) * w), 0, int((u + du + 0.006) * w), h], fill=yellow)
+                else:
+                    d.rectangle([int((u - 0.01) * w), 0, int((u + 0.01) * w), dash], fill=yellow)
+                continue
             d.rectangle([int((u - 0.01) * w), 0, int((u + 0.01) * w), h if solid else dash], fill=white)
     return img.filter(ImageFilter.GaussianBlur(0.6))
 
