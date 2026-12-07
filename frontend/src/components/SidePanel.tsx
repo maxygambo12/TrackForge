@@ -4,6 +4,7 @@ import { areaKm2, closedPolygon, corridor, pathLengthKm, roadsLengthKm, slugify 
 import { Icon } from "./Icon";
 import { useBuild } from "../lib/builds";
 import WaypointList from "./WaypointList";
+import { areaParts, fmtWidth, lengthParts, useUnits } from "../lib/units";
 
 const OPTION_LABELS: { key: keyof Options; label: string; hint: string }[] = [
   { key: "side_roads", label: "All roads in the corridor", hint: "Side streets inside the width, joined to your road" },
@@ -11,6 +12,7 @@ const OPTION_LABELS: { key: keyof Options; label: string; hint: string }[] = [
   { key: "fill_buildings", label: "Fill in missing buildings", hint: "Satellite-detected footprints where OSM has none" },
   { key: "bridges", label: "Bridges & tunnels", hint: "Decks, pillars and parapets; tunnels through hills" },
   { key: "street_furniture", label: "Traffic lights & signs", hint: "Signals, stop signs, lamps, zebra crossings" },
+  { key: "auto_guardrails", label: "Guardrails at drop-offs", hint: "Where the ground falls away steeply beside a through road and the map has no barrier" },
   { key: "water", label: "Water", hint: "Lakes, ponds and rivers from OpenStreetMap as water surfaces" },
   { key: "lidar_terrain", label: "LiDAR ground", hint: "1 m laser-measured terrain and road heights where a country publishes it (US, NL, England, France, ...)" },
   { key: "real_3d", label: "Real 3D (LiDAR / canopy map)", hint: "Measured buildings and trees: LiDAR where published, global canopy heights elsewhere" },
@@ -32,6 +34,8 @@ function Step({ n, title, children }: { n: string; title: string; children: Reac
 }
 
 export default function SidePanel() {
+  const units = useUnits((u) => u.units);
+  const toggleUnits = useUnits((u) => u.toggle);
   const s = useStore();
   const startBuild = useBuild((b) => b.start);
   const road = s.mode === "road";
@@ -98,7 +102,7 @@ export default function SidePanel() {
             <div className="slider">
               <div className="slider-head">
                 <label htmlFor="width">Width each side of the road</label>
-                <span className="value">{s.widthM} m</span>
+                <span className="value">{fmtWidth(s.widthM, units)}</span>
               </div>
               <input
                 id="width"
@@ -163,14 +167,14 @@ export default function SidePanel() {
       </div>
 
       <footer className="panel-foot">
-        <div className="stats">
+        <div className="stats" onClick={toggleUnits} title="Click to switch between kilometres and miles" role="button">
           <div>
-            <span className="stat-v">{stats.areaKm2 ? stats.areaKm2.toFixed(2) : "–"}</span>
-            <span className="stat-l">km² area</span>
+            <span className="stat-v">{stats.areaKm2 ? areaParts(stats.areaKm2, units)[0] : "–"}</span>
+            <span className="stat-l">{areaParts(0, units)[1]} area</span>
           </div>
           <div>
-            <span className="stat-v">{stats.lengthKm ? stats.lengthKm.toFixed(2) : "–"}</span>
-            <span className="stat-l">km of road</span>
+            <span className="stat-v">{stats.lengthKm ? lengthParts(stats.lengthKm * 1000, units)[0] : "–"}</span>
+            <span className="stat-l">{lengthParts(0, units)[1]} of road</span>
           </div>
         </div>
         <button

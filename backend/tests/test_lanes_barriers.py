@@ -350,3 +350,44 @@ def test_yellow_centre_lines():
     centre = slice(250, 262)
     yellowish = lambda im: ((im[:100, centre, 0] - im[:100, centre, 2]) > 80).mean()  # noqa: E731
     assert yellowish(a) > 0.2 and yellowish(b) < 0.01
+
+
+def test_conifers_from_shape_tags_and_climate():
+    from app.pipeline.build import conifer_prior
+
+    assert conifer_prior(10, [100.0])[0] < 0.1 and conifer_prior(62, [100.0])[0] > 0.7
+    assert conifer_prior(34, [1700.0])[0] > 0.7 > conifer_prior(34, [100.0])[0]  # mountains vs lowland
+    road = RoadLine(np.array([[-50.0, 0.0], [50.0, 0.0]]), np.zeros(2), np.full(2, 3.5))
+    net = Network([road], road, [])
+    model = G.TerrainModel(lambda xy: np.zeros(len(xy)), road_samples(net))
+    P = np.array([[0.0, 30.0], [10.0, 30.0]])
+    mb = MeshBuilder()
+    G.build_trees(P, model, mb, kinds=np.array([G.TREE_WOOD, G.TREE_WOOD]), heights=np.array([20.0, 20.0]),
+                  widths=np.array([12.0, 12.0]), conifer=np.array([True, False]))
+    pos, uv, _, idx = mb.arrays()
+    per_tree = pos.reshape(4, 2, 4, 3)  # 4 cards x 2 trees x 4 corners
+    width = lambda t: np.ptp(per_tree[0, t, :, :2], axis=0).max()  # noqa: E731
+    assert width(0) <= 0.42 * 20 + 1e-6 < width(1)  # the conifer is narrow
+    uvt = uv.reshape(4, 2, 4, 2)
+    assert uvt[:, 0, :, 0].min() >= 0.5 and uvt[:, 1, :, 0].max() <= 0.5  # atlas halves
+
+
+def test_guardrails_where_the_ground_drops_away():
+    # a road along a hillside: the ground falls away steeply on its right (y < 0) for 200 m
+    road = _line(0, 600, kind="main")
+    net = Network([road], road, [])
+
+    def ground(xy):
+        xy = np.atleast_2d(xy)
+        cliff = (xy[:, 0] > 200) & (xy[:, 0] < 400) & (xy[:, 1] < -6)
+        return np.where(cliff, -8.0, 0.0)
+
+    rails = G.dropoff_guardrails(net, ground)
+    assert len(rails) == 1
+    xy, kind = rails[0]
+    assert kind == "guard_rail" and (xy[:, 1] < 0).all()  # on the drop side only
+    assert 190 <= xy[:, 0].min() <= 215 and 385 <= xy[:, 0].max() <= 410
+    mapped = [(np.array([[200.0, xy[0, 1]], [400.0, xy[0, 1]]]), "guard_rail")]
+    assert G.dropoff_guardrails(net, ground, existing=mapped) == []  # mapped already: no second rail
+    road.struct = np.where((road.xy[:, 0] > 150) & (road.xy[:, 0] < 450), 1, 0).astype(np.int8)
+    assert G.dropoff_guardrails(net, ground) == []  # a bridge has parapets

@@ -1096,10 +1096,12 @@ def _thin_idx(P, cell):
 
 
 def build_trees(P: np.ndarray, model: TerrainModel, mb: MeshBuilder, kinds=None, trunks: MeshBuilder | None = None,
-                seed: int = 12, heights=None, widths=None):
+                seed: int = 12, heights=None, widths=None, conifer=None):
     """Crossed alpha cards for the crowns (mb) and solid trunks (trunks: 6-sided, with
     collision: you hit a tree, you don't drive through it). Size follows the setting, or the
-    measured heights / crown widths (LiDAR, canopy map) where given (NaN = use the setting)."""
+    measured heights / crown widths (LiDAR, canopy map) where given (NaN = use the setting).
+    conifer: per tree, True = the conifer half of the tree atlas (textures.tree_atlas), with a
+    narrow crown; False / None = broadleaf."""
     if len(P) == 0:
         return
     rng = np.random.default_rng(seed)
@@ -1117,6 +1119,8 @@ def build_trees(P: np.ndarray, model: TerrainModel, mb: MeshBuilder, kinds=None,
             mw = mh & np.isfinite(widths)
             W[mw] = np.asarray(widths)[mw]
         W[mh] = np.clip(np.where(np.isfinite(W[mh]) & (W[mh] > 0), W[mh], 0.45 * H[mh]), 2.0, 16.0)
+    con = np.zeros(len(P), bool) if conifer is None else np.asarray(conifer, bool)
+    W[con] = np.minimum(W[con], 0.42 * H[con])  # a conifer's card is narrow for its height
     rot = rng.uniform(0, math.pi, len(P))
     quads_pos, quads_uv = [], []
     for k, ang in enumerate((0.0, math.pi / 2)):
@@ -1130,8 +1134,10 @@ def build_trees(P: np.ndarray, model: TerrainModel, mb: MeshBuilder, kinds=None,
         quads_pos.append(np.stack([b, a, d, c], 1))  # back side
     n_quads = len(quads_pos)
     pos = np.concatenate(quads_pos, axis=0).reshape(-1, 3)
-    uvq = np.array([[0, 1], [1, 1], [1, 0], [0, 0]], float)
-    uv = np.tile(uvq, (n_quads * len(P), 1))
+    uvq = np.array([[0, 1], [0.5, 1], [0.5, 0], [0, 0]], float)  # the broadleaf half of the atlas
+    uv = np.tile(uvq, (n_quads * len(P), 1)).reshape(n_quads, len(P), 4, 2)
+    uv[:, con, :, 0] += 0.5  # conifers: the right half
+    uv = uv.reshape(-1, 2)
     base = np.arange(n_quads * len(P)) * 4
     tris = np.vstack([np.column_stack([base, base + 1, base + 2]), np.column_stack([base, base + 2, base + 3])])
     # winding: both sides exist; make each face point to its own side
@@ -1165,3 +1171,76 @@ def _tree_trunks(P, z, H, W, mb: MeshBuilder, sides: int = 6):
                           np.tile(np.concatenate([np.zeros(sides), np.ones(sides) * 3.0]), n)])
     mb.add(pos, uv, tris, nrm)
 
+
+
+# ------------------------------------------------------------------ guardrails at drop-offs
+
+DROPOFF_KINDS = {"motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "road", "main",
+                 "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link"}
+# A 3 m fall within 6.5 m of the shoulder is a slope of about 1:2; road design guidance asks
+# for a barrier on embankments steeper than ~1:3 and higher than ~3 m, so this errs cautious.
+DROP_M = 3.0  # the ground this far below the road ...
+DROP_OUT = 6.5  # ... this far beyond the shoulder: a guardrail
+RAIL_OUT = 0.5  # rail this far beyond the shoulder edge
+
+
+def dropoff_guardrails(net: Network, natural_fn, existing=(), step: float = 2.0, min_len: float = 30.0,
+                       gap: float = 16.0) -> list:
+    """Guardrail lines [(xy, "guard_rail")] where the ground falls away steeply beside a
+    through road (mountain roads, embankments) and OpenStreetMap maps none. Never on bridges
+    or in tunnels (parapets / walls there), never across junctions or side roads, and never
+    within 4 m of an existing barrier (existing: [(xy, kind)])."""
+    out = []
+    lines = [ln for ln in net.lines if len(ln.xy) >= 2]
+    if not lines:
+        return out
+    others_pts = [resample(np.asarray(ln.xy, float), 2.0) for ln in lines]
+    owner = np.concatenate([np.full(len(p), i) for i, p in enumerate(others_pts)])
+    hw_of = np.array([float(np.max(ln.hw)) for ln in lines])
+    all_pts = np.vstack(others_pts)
+    tree = cKDTree(all_pts)
+    ex = [resample(np.asarray(xy, float), 1.0) for xy, _ in existing if len(xy) >= 2]
+    ex_tree = cKDTree(np.vstack(ex)) if ex else None
+    for li, ln in enumerate(lines):
+        if ln.kind not in DROPOFF_KINDS or ln.length < min_len:
+            continue
+        xy0 = np.asarray(ln.xy, float)
+        s0 = cumlen(xy0)
+        n = max(2, int(s0[-1] / step) + 1)
+        s = np.linspace(0, s0[-1], n)
+        xy = np.column_stack([np.interp(s, s0, xy0[:, 0]), np.interp(s, s0, xy0[:, 1])])
+        h = np.interp(s, s0, ln.h + ln.lift)
+        hw = np.interp(s, s0, ln.hw)
+        st = np.interp(s, s0, ln.st().astype(float)) > 0.01  # bridges / tunnels
+        T = tangents(xy, False)
+        N = np.column_stack([-T[:, 1], T[:, 0]])
+        for side in (1.0, -1.0):
+            rail = xy + side * N * (hw + SHOULDER + RAIL_OUT)[:, None]
+            far = xy + side * N * (hw + SHOULDER + DROP_OUT)[:, None]
+            drop = h - natural_fn(far)
+            want = (drop >= DROP_M) & ~st
+            # not across junctions / side roads: another road near the rail or the drop zone
+            for pts in (rail, far):
+                d, i = tree.query(pts, k=4, distance_upper_bound=40.0)
+                ok = np.isfinite(d)
+                oi = owner[np.where(ok, i, 0)]
+                clash = ok & (oi != li) & (d < hw_of[oi] + 8.0)
+                want &= ~clash.any(axis=1)
+            if ex_tree is not None:
+                want &= ex_tree.query(rail)[0] > 4.0
+            # tidy: bridge short gaps, drop short runs, extend a little at the ends
+            g = int(gap / step)
+            idx = np.nonzero(want)[0]
+            for a, b in zip(idx[:-1], idx[1:]):
+                if 1 < b - a <= g and not st[a:b].any():
+                    want[a:b] = True
+            for a, b in _runs(want):
+                if (b - a) * step < min_len:
+                    continue
+                a2, b2 = max(0, a - 2), min(len(want), b + 2)
+                while a2 < a and st[a2]:
+                    a2 += 1
+                while b2 > b and st[b2 - 1]:
+                    b2 -= 1
+                out.append((rail[a2:b2], "guard_rail"))
+    return out

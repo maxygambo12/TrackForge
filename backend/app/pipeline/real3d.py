@@ -78,10 +78,41 @@ def tree_peaks(H, cell, min_height=3.0, min_gap=4.0):
         return np.zeros(0, int), np.zeros(0, int), np.zeros(0), np.zeros(0)
     cen = np.asarray(ndi.center_of_mass(peak, lab, np.arange(1, n + 1)))
     r, c = np.round(cen[:, 0]).astype(int), np.round(cen[:, 1]).astype(int)
-    h = np.asarray(ndi.maximum(Hs, lab, np.arange(1, n + 1)), float)
-    # crown width: where the canopy around the top falls below 60 % of its height (capped)
-    w = np.clip(0.28 * h + 1.5, 2.5, 14.0)
+    hs = np.asarray(ndi.maximum(Hs, lab, np.arange(1, n + 1)), float)
+    # the height from the unsmoothed grid near the top: smoothing shaves a pine's sharp tip
+    raw = np.where(np.isfinite(H), H, 0).astype(np.float32)
+    near = max(3, int(round(2.0 / cell)) | 1)
+    h = np.maximum(hs, ndi.maximum_filter(raw, size=near)[r, c].astype(float))
+    w = np.clip(0.28 * h + 1.5, 2.5, 14.0)  # typical crown width for the height
+    if cell <= 1.5:  # fine enough to measure: where the canopy falls below 60 % of the top
+        meas = crown_widths(Hs, r, c, hs, cell)
+        ok = np.isfinite(meas)
+        w[ok] = np.clip(meas[ok], 1.5, 16.0)
     return r, c, h.astype(float), w.astype(float)
+
+
+def crown_widths(Hs, r, c, h, cell, frac=0.6, max_r=9.0):
+    """Measured crown widths (m): from each top, walk out in 8 directions until the canopy is
+    below frac of the top's height (or rises again: the next crown) and average the radii.
+    Conifers come out narrow for their height, broadleaf crowns wide. NaN where unmeasurable."""
+    ny, nx = Hs.shape
+    steps = int(max_r / cell)
+    dirs = [(0, 1), (1, 1), (1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1)]
+    radii = np.full((len(r), len(dirs)), np.nan)
+    for j, (dy, dx) in enumerate(dirs):
+        unit = np.hypot(dy, dx) * cell
+        done = np.zeros(len(r), bool)
+        prev = h.copy()
+        for k in range(1, steps + 1):
+            rr, cc = r + dy * k, c + dx * k
+            inside = (rr >= 0) & (rr < ny) & (cc >= 0) & (cc < nx)
+            v = np.where(inside, Hs[np.clip(rr, 0, ny - 1), np.clip(cc, 0, nx - 1)], 0.0)
+            edge = ~done & ((v < frac * h) | (v > prev + 0.5) | ~inside)
+            radii[edge, j] = (k - 0.5) * unit
+            done |= edge
+            prev = np.where(done, prev, v)
+        radii[~done, j] = steps * unit
+    return 2.0 * np.nanmedian(radii, axis=1)
 
 
 def canopy_map_trees(area_ll, proj, exclude=None, progress=None):

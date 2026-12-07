@@ -365,3 +365,5 @@ kbd { font-family: inherit; font-size: 11px; border: 1px solid var(--line-2); bo
 .wpleg { margin-left: 17px; border-left: 2px dashed var(--line-2); padding: 1px 0 1px 18px; font-size: 11px; color: var(--muted); }
 .wpfoot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-top: 1px solid var(--line); flex-wrap: wrap; }
 .wpfoot .check { margin: 0; padding: 2px 4px; font-size: 12.5px; }
+
+.stats[role="button"] { cursor: pointer; }

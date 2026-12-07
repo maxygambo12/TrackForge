@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { mapsApi, useBuild, type MapEntry } from "../lib/builds";
 import { useStore } from "../lib/store";
 import { Icon } from "./Icon";
+import { fmtLength, useUnits } from "../lib/units";
 
 const STATUS_LABEL: Record<string, string> = {
   built: "Ready",
@@ -16,6 +17,7 @@ function fmtDate(t?: number) {
 }
 
 export default function MyMaps() {
+  const units = useUnits((u) => u.units);
   const setTab = useStore((s) => s.setTab);
   const showToast = useStore((s) => s.showToast);
   const build = useBuild();
@@ -99,7 +101,7 @@ export default function MyMaps() {
                     </div>
                     <div className="mapmeta mono">content/tracks/{m.id}</div>
                     <div className="mapmeta">
-                      {s.road_length_m ? `${(Number(s.road_length_m) / 1000).toFixed(2)} km · ` : ""}
+                      {s.road_length_m ? `${fmtLength(Number(s.road_length_m), units)} · ` : ""}
                       {s.kn5_bytes ? `${(Number(s.kn5_bytes) / 1e6).toFixed(1)} MB · ` : ""}
                       {fmtDate(m.updated)}
                     </div>

@@ -1,6 +1,7 @@
 import { useBuild, STEP_ORDER } from "../lib/builds";
 import { useStore } from "../lib/store";
 import { Icon } from "./Icon";
+import { lengthParts, useUnits } from "../lib/units";
 
 function StepRow({ k }: { k: string }) {
   const st = useBuild((s) => s.steps[k]);
@@ -27,6 +28,7 @@ function StepRow({ k }: { k: string }) {
 }
 
 export default function BuildModal() {
+  const units = useUnits((u) => u.units);
   const b = useBuild();
   const setTab = useStore((s) => s.setTab);
   if (!b.open) return null;
@@ -55,7 +57,7 @@ export default function BuildModal() {
         )}
         {b.status === "done" && stats && (
           <div className="bstats">
-            <span><b>{((stats.road_length_m ?? 0) / 1000).toFixed(2)}</b> km road</span>
+            <span><b>{lengthParts(stats.road_length_m ?? 0, units)[0]}</b> {lengthParts(0, units)[1]} road</span>
             <span><b>{(stats.triangles ?? 0).toLocaleString()}</b> triangles</span>
             {stats.buildings ? <span><b>{stats.buildings}</b> buildings</span> : null}
             {stats.trees ? <span><b>{stats.trees}</b> trees</span> : null}

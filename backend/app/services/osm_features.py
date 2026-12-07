@@ -42,6 +42,7 @@ class Features:
     furniture: list[tuple[float, float, str, dict]] = field(default_factory=list)  # lon, lat, kind, tags
     barriers: list[tuple[LineString, str]] = field(default_factory=list)  # lon/lat line, barrier kind
     water: list[Polygon] = field(default_factory=list)  # lon/lat: lakes, ponds, river areas
+    tree_leaf: list = field(default_factory=list)  # per tree area: OSM leaf_type (needleleaved / ...) or None
 
 
 FURNITURE = {"traffic_signals", "stop", "give_way", "street_lamp", "crossing", "bus_stop"}
@@ -175,6 +176,7 @@ def fetch_features(bbox, tile_filter=None, progress=None) -> Features:
     furniture: list = []
     barriers: list = []
     water: list = []
+    leaf: list = []
 
     def classify(tags) -> float | None:
         if tags.get("landuse") in TREE_LANDUSE or tags.get("natural") in ("wood",):
@@ -252,7 +254,8 @@ def fetch_features(bbox, tile_filter=None, progress=None) -> Features:
             d = classify(tags)
             if d:
                 areas.extend((p, d) for p in polys)
-    return Features(buildings, areas, points, rows, furniture, barriers, water)
+                leaf.extend([tags.get("leaf_type")] * len(polys))
+    return Features(buildings, areas, points, rows, furniture, barriers, water, leaf)
 
 
 def _is_water(tags) -> bool:

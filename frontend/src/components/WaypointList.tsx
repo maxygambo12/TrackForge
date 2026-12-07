@@ -2,10 +2,7 @@ import { getMap } from "../lib/mapRef";
 import { useStore } from "../lib/store";
 import { Icon } from "./Icon";
 import { wpLabel } from "./MapView";
-
-function fmtDist(m: number) {
-  return m >= 1000 ? `${(m / 1000).toFixed(m >= 10000 ? 0 : 1)} km` : `${Math.round(m)} m`;
-}
+import { fmtShort, useUnits } from "../lib/units";
 
 const PROVIDER: Record<string, string> = {
   mapbox: "Routed with Mapbox (OSM roads)",
@@ -23,6 +20,7 @@ export default function WaypointList() {
   const provider = useStore((s) => s.routeProvider);
   const snapping = useStore((s) => s.snapping);
   const avoid = useStore((s) => s.avoidMotorways);
+  const units = useUnits((u) => u.units);
   const { setHoverWp, removeWaypoint, reorderWaypoint, setAvoidMotorways } = useStore.getState();
 
   if (wps.length === 0) return null;
@@ -43,7 +41,7 @@ export default function WaypointList() {
               onMouseLeave={() => setHoverWp(null)}
             >
               {i > 0 && legs[i - 1] !== undefined && (
-                <div className="wpleg"><span>{fmtDist(legs[i - 1])}</span></div>
+                <div className="wpleg"><span>{fmtShort(legs[i - 1], units)}</span></div>
               )}
               <div className="wpmain">
                 <button
@@ -79,7 +77,7 @@ export default function WaypointList() {
       <div className="wpfoot">
         <span className="hint">
           {snapping ? <span className="spinner inline" /> : null}
-          {n > 1 ? `${fmtDist(total)} · ${PROVIDER[provider] ?? ""}` : "Click the map to set the finish."}
+          {n > 1 ? `${fmtShort(total, units)} · ${PROVIDER[provider] ?? ""}` : "Click the map to set the finish."}
         </span>
         <label className="check inline">
           <input type="checkbox" checked={avoid} onChange={(e) => setAvoidMotorways(e.target.checked)} />

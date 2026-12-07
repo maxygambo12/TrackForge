@@ -61,6 +61,7 @@ class OptionsModel(BaseModel):
     fill_buildings: bool = True
     real_3d: bool = True
     lidar_terrain: bool = True
+    auto_guardrails: bool = True
     water: bool = True
     bridges: bool = True
     street_furniture: bool = True

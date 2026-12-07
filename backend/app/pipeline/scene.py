@@ -36,6 +36,8 @@ class Mesh:
     visible: bool = True
     transparent: bool = False
     group: str = "main"  # which KN5 file it lands in
+    game: bool = True  # in the KN5 (False: browser preview only)
+    preview: bool = True  # in the browser preview GLB (False: game only)
 
 
 @dataclass
@@ -58,10 +60,11 @@ class Scene:
         self.materials[m.name] = m
 
     def stats(self) -> dict:
+        game = [m for m in self.meshes if m.game]  # what ends up in Assetto Corsa
         return {
-            "meshes": len(self.meshes),
-            "vertices": int(sum(len(m.positions) for m in self.meshes)),
-            "triangles": int(sum(len(m.indices) for m in self.meshes)),
+            "meshes": len(game),
+            "vertices": int(sum(len(m.positions) for m in game)),
+            "triangles": int(sum(len(m.indices) for m in game)),
             "textures": len(self.textures),
             "materials": len(self.materials),
         }

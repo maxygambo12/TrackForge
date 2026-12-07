@@ -146,6 +146,13 @@ def tree_sprite(seed: int = 7) -> Image.Image:
         a = np.maximum(a, 1 - ((xx - cx) ** 2 + (yy - cy) ** 2) / r**2)
     n = _noise(h, w, seed, (1, 3, 9), (0.4, 0.35, 0.25))
     crown = (a + (n - 0.5) * 0.9) > 0.25
+    # no stray leaf specks floating round the tree: keep the crown itself, minus pinholes
+    from scipy import ndimage as ndi
+    lab, k = ndi.label(crown)
+    if k > 1:
+        sizes = ndi.sum(crown, lab, np.arange(1, k + 1))
+        crown = np.isin(lab, 1 + np.nonzero(sizes >= 0.02 * sizes.max())[0])
+    crown = ndi.binary_opening(crown, np.ones((3, 3)))
     trunk = (np.abs(xx - w / 2) < 9) & (yy > h * 0.55)
     col = np.zeros((h, w, 4), np.uint8)
     shade = np.clip(0.55 + 0.6 * n - 0.25 * (yy / h), 0.2, 1.2)
@@ -157,6 +164,44 @@ def tree_sprite(seed: int = 7) -> Image.Image:
     # transparent texels get foliage colour so mipmaps don't bleed dark halos
     col[col[..., 3] == 0, :3] = (66, 104, 48)
     return Image.fromarray(col, "RGBA")
+
+
+def conifer_sprite(seed: int = 8) -> Image.Image:
+    """RGBA billboard of a conifer: a narrow, tiered, dark blue-green cone on a short trunk."""
+    w, h = 256, 512
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    top, base = h * 0.03, h * 0.86
+    t = np.clip((yy - top) / (base - top), 0, 1)  # 0 at the tip, 1 at the lowest branches
+    half = 8 + t * (w * 0.46)
+    # drooping tiers of branches: the edge pulses with each whorl
+    tiers = 9
+    wob = 0.05 * np.sin(xx / 7.0 + rng.uniform(0, 6.3)) + 0.04 * np.sin(xx / 3.1)  # uneven whorls
+    phase = (t * tiers + wob) % 1.0
+    half = half * (0.74 + 0.26 * phase)
+    n = _noise(h, w, seed, (1, 2, 6), (0.45, 0.35, 0.2))
+    edge = half * (0.85 + 0.3 * (n - 0.5))
+    crown = (np.abs(xx - w / 2) < edge) & (yy >= top) & (yy <= base)
+    crown &= rng.random((h, w)) > 0.04  # a little see-through
+    trunk = (np.abs(xx - w / 2) < 7) & (yy > base - 6)
+    col = np.zeros((h, w, 4), np.uint8)
+    shade = np.clip(0.55 + 0.55 * n - 0.3 * phase + 0.2 * (1 - t), 0.25, 1.15)
+    col[..., 0] = np.clip(40 * shade, 0, 255)
+    col[..., 1] = np.clip(84 * shade, 0, 255)
+    col[..., 2] = np.clip(56 * shade, 0, 255)
+    col[trunk & ~crown, :3] = (72, 52, 36)
+    col[..., 3] = np.where(crown | trunk, 255, 0)
+    col[col[..., 3] == 0, :3] = (38, 74, 50)
+    return Image.fromarray(col, "RGBA")
+
+
+def tree_atlas() -> Image.Image:
+    """Both tree billboards in one texture (one material): broadleaf on the left half (u 0-0.5),
+    conifer on the right (u 0.5-1)."""
+    out = Image.new("RGBA", (512, 512))
+    out.paste(tree_sprite(), (0, 0))
+    out.paste(conifer_sprite(), (256, 0))
+    return out
 
 
 def bark() -> Image.Image:

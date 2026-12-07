@@ -46,10 +46,11 @@ class Kn5Exporter:
     name = "kn5-python"
 
     def export(self, scene: Scene, out_dir: Path, base_name: str) -> list[Path]:
-        groups = sorted({m.group for m in scene.meshes}, key=lambda g: (g != "main", g))
+        game = [m for m in scene.meshes if m.game]  # preview-only stand-ins stay out of the KN5
+        groups = sorted({m.group for m in game}, key=lambda g: (g != "main", g))
         written = []
         for g in groups:
-            meshes = [m for m in scene.meshes if m.group == g]
+            meshes = [m for m in game if m.group == g]
             fname = f"{base_name}.kn5" if g == "main" else f"{base_name}_{g}.kn5"
             mats_used = sorted({m.material for m in meshes}, key=list(scene.materials).index)
             mat_index = {n: i for i, n in enumerate(mats_used)}

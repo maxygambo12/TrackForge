@@ -35,7 +35,7 @@ from . import geometry as G
 from .furniture import build_furniture
 from . import package as PK
 from . import textures as TX
-from .meshutil import MeshBuilder, grid_chunks, submesh
+from .meshutil import MeshBuilder, cumlen, grid_chunks, submesh
 from .network import UNPAVED_KEY, Network, area_mode, road_mode_with_side_roads, road_samples, road_surface
 from . import real3d as R3
 from .sat_trees import satellite_trees
@@ -63,6 +63,7 @@ class BuildOptions:
     side_roads: bool = True  # road mode: also model every road inside the corridor
     fill_buildings: bool = True  # add Overture (ML) footprints where OSM has no building
     real_3d: bool = True  # measured buildings / trees: local LiDAR, else the worldwide canopy map
+    auto_guardrails: bool = True  # guardrails where the ground drops steeply beside a through road
     lidar_terrain: bool = True  # laser-measured ground (1 m) for roads and terrain where published
     water: bool = True  # lakes, ponds and rivers as water surfaces
     bridges: bool = True
@@ -364,10 +365,15 @@ class Builder:
                 pos, uv, nrm, idx = mb.arrays()
                 self.add_mesh(name, "concrete", pos, uv, idx, nrm, cast_shadows=True)
             self.stats["bridges_tunnels"] = int(n_struct)
-        if opt.walls:
-            # barriers only where OpenStreetMap maps them (guard rails, jersey barriers, walls)
-            barriers = [(self.proj.fwd_pts(np.asarray(ls.coords)), kind) for ls, kind in (feats.barriers if feats else [])]
-            self.p("roads", 0.6, f"Adding {len(barriers)} mapped barriers")
+        if opt.walls or opt.auto_guardrails:
+            # barriers where OpenStreetMap maps them (guard rails, jersey barriers, walls) ...
+            barriers = [(self.proj.fwd_pts(np.asarray(ls.coords)), kind)
+                        for ls, kind in (feats.barriers if feats and opt.walls else [])]
+            if opt.auto_guardrails:  # ... and guardrails where the ground falls away beside the road
+                auto = G.dropoff_guardrails(net, model.natural_fn, existing=barriers)
+                self.stats["guardrails_dropoff_m"] = round(sum(float(cumlen(xy)[-1]) for xy, _ in auto), 0)
+                barriers += auto
+            self.p("roads", 0.6, f"Adding {len(barriers)} barriers")
             self.material("wall_guardrail", "guardrail.dds", TX.guardrail(), ksAmbient=0.4, ksDiffuse=0.5, ksSpecular=0.2, ksSpecularEXP=20)
             self.material("concrete", "concrete.dds", TX.concrete(), ksAmbient=0.45, ksDiffuse=0.5)
             rail_mb, conc_mb = MeshBuilder(), MeshBuilder()
@@ -725,7 +731,9 @@ class Builder:
                                            extra=extra, return_sizes=True)
             self.stats["tree_cap"] = cap
             if len(P):
-                self.material("tree", "tree.dds", TX.tree_sprite(), alpha=True, ksAmbient=0.5, ksDiffuse=0.4)
+                self.material("tree", "tree_atlas.dds", TX.tree_atlas(), alpha=True, ksAmbient=0.5, ksDiffuse=0.4)
+                conifer = self._conifers(P, K, TH, TW, areas, feats.tree_leaf, model)
+                self.stats["conifers"] = int(conifer.sum())
                 self.material("tree_bark", "bark.dds", TX.bark(), ksAmbient=0.45, ksDiffuse=0.5)
                 # trunks you can reach are solid (WALL); further out they are scenery only, which
                 # keeps the collision mesh small when there are tens of thousands of trees
@@ -735,17 +743,28 @@ class Builder:
                 tmb, trunk_mb, far_mb = MeshBuilder(), MeshBuilder(), MeshBuilder()
                 for sel, tr in ((solid, trunk_mb), (~solid, far_mb)):
                     if sel.any():
-                        G.build_trees(P[sel], model, tmb, kinds=K[sel], trunks=tr, heights=TH[sel], widths=TW[sel])
+                        G.build_trees(P[sel], model, tmb, kinds=K[sel], trunks=tr, heights=TH[sel], widths=TW[sel],
+                                      conifer=conifer[sel])
                 pos, uv, nrm, idx = tmb.arrays()
-                self.add_mesh("trees", "tree", pos, uv, idx, nrm, group="objects", cast_shadows=True, chunk=300.0)
+                self.add_mesh("trees", "tree", pos, uv, idx, nrm, group="objects", cast_shadows=True, chunk=300.0,
+                              preview=False)
                 if not trunk_mb.empty():
                     pos, uv, nrm, idx = trunk_mb.arrays()  # solid trunks: you hit a tree (WALL surface)
                     self.add_mesh("1WALL_tree_trunks", "tree_bark", pos, uv, idx, nrm, group="objects",
                                   cast_shadows=True, chunk=300.0)
-                if not far_mb.empty():
+                if not far_mb.empty():  # distant trunks: game only (too small to see in the preview)
                     pos, uv, nrm, idx = far_mb.arrays()
                     self.add_mesh("tree_trunks_far", "tree_bark", pos, uv, idx, nrm, group="objects",
-                                  cast_shadows=True, chunk=300.0)
+                                  cast_shadows=True, chunk=300.0, preview=False)
+                # the browser preview gets a lighter forest: every tree near the route, a third of
+                # the rest (the full set is ~half of all vertices on wooded routes)
+                d_main = cKDTree(np.asarray(net.main.xy)).query(P)[0]
+                keep = (d_main < PREVIEW_TREES_M) | (np.arange(len(P)) % 3 == 0)
+                pmb = MeshBuilder()
+                G.build_trees(P[keep], model, pmb, kinds=K[keep], heights=TH[keep], widths=TW[keep],
+                              conifer=conifer[keep])
+                pos, uv, nrm, idx = pmb.arrays()
+                self.add_mesh("trees_preview", "tree", pos, uv, idx, nrm, group="objects", chunk=None, game=False)
                 self.stats["trees_solid"] = int(solid.sum())
                 n_t = len(P)
         self.stats["trees"] = n_t
@@ -759,10 +778,11 @@ class Builder:
             # US-style (rectangular) speed signs in the US and its territories; elsewhere round
             # ones. Without a known country: mph on the American side of the Atlantic.
             iso = self.country.get("iso", "")
-            us = iso in US_STYLE if iso else (net.main.speed_unit == "mph"
-                                               and float(self.proj.inv_pts(net.main.xy[:1])[0][0]) < -30)
+            us = iso in US_STYLE or iso == "CA" if iso else (net.main.speed_unit == "mph"
+                                                              and float(self.proj.inv_pts(net.main.xy[:1])[0][0]) < -30)
+            header = ("MAXIMUM",) if iso == "CA" else ("SPEED", "LIMIT")  # Canada's signs read MAXIMUM
             lamps = []
-            fm, counts, atlas = build_furniture(net, model, items, us_style=us, lamps_out=lamps,
+            fm, counts, atlas = build_furniture(net, model, items, us_style=us, lamps_out=lamps, header=header,
                                                 left_hand=bool(self.country.get("left_hand")))
             self.lamps = lamps
             mats = {"poles": ("street_metal", "metal.dds", F.tex_metal(), False),
@@ -782,6 +802,26 @@ class Builder:
                 self.add_mesh(name, mat, pos, uv, idx, nrm, group=group, cast_shadows=key not in ("zebra", "lamp_glow"))
             self.stats.update(counts)
         self.p("objects", 0.9, f"{n_b} buildings, {n_t} trees")
+
+    def _conifers(self, P, K, TH, TW, areas, leaf, model):
+        """Which trees are conifers: the forest's OSM leaf_type where mapped, else the measured
+        crown shape (narrow for its height = conifer), else the climate (altitude, latitude)."""
+        lat = float(self.proj.inv(np.array([float(P[:, 0].mean())]), np.array([float(P[:, 1].mean())]))[1][0])
+        z = model.natural_fn(P)
+        p = conifer_prior(abs(lat), z)
+        ratio = np.where(np.isfinite(TH) & np.isfinite(TW) & (TH > 3), TW / np.maximum(TH, 1e-6), np.nan)
+        shape = np.clip((0.5 - ratio) / 0.25, 0.0, 1.0)
+        has = np.isfinite(shape)
+        p = np.where(has, 0.75 * np.nan_to_num(shape) + 0.25 * p, p)
+        tag = {"needleleaved": 0.95, "broadleaved": 0.05, "mixed": 0.5, "leafless": 0.1}
+        for (poly, _), lt in zip(areas, leaf or []):
+            if lt in tag and not poly.is_empty:
+                inside = shapely.contains_xy(poly, P[:, 0], P[:, 1])
+                p[inside] = np.where(has[inside], 0.6 * tag[lt] + 0.4 * np.nan_to_num(shape[inside]), tag[lt])
+        p = np.where((K == G.TREE_STREET) | (K == G.TREE_ROW), p * 0.4, p)  # street trees: mostly broadleaf
+        # a stable per-position draw, so rebuilding gives the same forest
+        u = (np.sin(P[:, 0] * 12.9898 + P[:, 1] * 78.233) * 43758.5453) % 1.0
+        return u < p
 
     def _roofs(self, rflat: MeshBuilder, rpitch: MeshBuilder):
         """Roofs show the real roof from the satellite photo when imagery is available."""
@@ -1022,7 +1062,23 @@ class FlatHeightmap:
 YELLOW_CENTRE = {"US", "CA", "MX", "PR", "GU", "VI", "AS", "MP", "BR", "AR", "CL", "CO", "PE", "EC", "VE", "UY", "PY",
                  "BO", "CR", "PA", "GT", "HN", "SV", "NI", "DO", "KR", "NO", "FI", "IS"}
 US_STYLE = {"US", "PR", "GU", "VI", "AS", "MP", "UM"}  # rectangular "SPEED LIMIT" signs
-SOLID_TREES_M = 40.0  # trunks this close to a road centreline have collision
+SOLID_TREES_M = 40.0
+PREVIEW_TREES_M = 150.0  # the 3D preview shows every tree this close to the route, 1 in 3 beyond  # trunks this close to a road centreline have collision
+
+
+def conifer_prior(abs_lat: float, z) -> np.ndarray:
+    """Chance a tree is a conifer from climate alone: few in the tropics, many in the boreal
+    north (and far south), more with altitude (mountain forests are mostly conifers)."""
+    z = np.asarray(z, float)
+    if abs_lat >= 58:
+        base = 0.8
+    elif abs_lat >= 50:
+        base = 0.45
+    elif abs_lat >= 23:
+        base = 0.18
+    else:
+        base = 0.05
+    return np.clip(base + np.clip((z - 900.0) / 1200.0, 0.0, 0.65), 0.0, 0.95)
 
 
 def tree_cap(route_m: float) -> int:

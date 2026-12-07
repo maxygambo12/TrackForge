@@ -14,7 +14,7 @@ def write_glb(scene: Scene, path: Path, skip_groups: tuple = ()) -> int:
     tms = trimesh.Scene()
     by_mat: dict[str, list] = {}
     for m in scene.meshes:
-        if m.group in skip_groups or not m.visible:
+        if m.group in skip_groups or not m.visible or not m.preview:
             continue
         by_mat.setdefault(m.material, []).append(m)
     for mat_name, meshes in by_mat.items():

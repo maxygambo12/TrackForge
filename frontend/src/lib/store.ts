@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { fmtLength, useUnits } from "./units";
 import type { FeatureCollection } from "geojson";
 import { api, type LonLat } from "./api";
 
@@ -15,6 +16,7 @@ export interface Options {
   fill_buildings: boolean;
   real_3d: boolean;
   lidar_terrain: boolean;
+  auto_guardrails: boolean;
   water: boolean;
   bridges: boolean;
   street_furniture: boolean;
@@ -112,7 +114,7 @@ export const useStore = create<State>((set, get) => {
       if (seq !== snapSeq) return;
       set({ path: r.path, waypoints: r.snapped, wpNames: r.names, legs: r.legs, routeProvider: r.provider, snapping: false });
       const total = r.legs.reduce((a, b) => a + b, 0);
-      if (total > 40000) get().showToast(`Route is ${(total / 1000).toFixed(0)} km. Long roads make large, slow builds.`);
+      if (total > 40000) get().showToast(`Route is ${fmtLength(total, useUnits.getState().units, 0)}. Long roads make large, slow builds.`);
     } catch (e) {
       if (seq !== snapSeq) return;
       // Fall back to straight segments so the user can keep drawing offline.
@@ -168,7 +170,7 @@ export const useStore = create<State>((set, get) => {
     name: "",
     options: {
       buildings: true, trees: true, satellite: true, walls: false, side_roads: true,
-      fill_buildings: true, real_3d: true, lidar_terrain: true, water: true, bridges: true, street_furniture: true,
+      fill_buildings: true, real_3d: true, lidar_terrain: true, water: true, auto_guardrails: true, bridges: true, street_furniture: true,
     },
     toast: null,
 

@@ -56,9 +56,10 @@ def _font(size):
     return ImageFont.load_default()
 
 
-def tex_signs(speeds=(), us_style: bool = False) -> Image.Image:
+def tex_signs(speeds=(), us_style: bool = False, header=("SPEED", "LIMIT")) -> Image.Image:
     """RGBA atlas, one SLOT square each: stop | give way | bus stop | one per speed in `speeds`.
-    US style: give way reads YIELD, speed limits are white rectangles (SPEED LIMIT nn);
+    US style: give way reads YIELD, speed limits are white rectangles (SPEED LIMIT nn, or the
+    header words given, e.g. Canada's MAXIMUM);
     elsewhere speed limits are round with a red ring."""
     img = Image.new("RGBA", (SLOT * (3 + len(speeds)), SLOT), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -85,8 +86,9 @@ def tex_signs(speeds=(), us_style: bool = False) -> Image.Image:
         if us_style:
             d.rounded_rectangle([x0 + 40, 8, x0 + 216, 248], radius=14, fill=(250, 250, 250, 255),
                                 outline=(10, 10, 10, 255), width=8)
-            d.text((x0 + 128, 52), "SPEED", fill=(10, 10, 10, 255), font=_font(34), anchor="mm")
-            d.text((x0 + 128, 92), "LIMIT", fill=(10, 10, 10, 255), font=_font(34), anchor="mm")
+            for j, word in enumerate(header):
+                y = 72 if len(header) == 1 else 52 + 40 * j
+                d.text((x0 + 128, y), word, fill=(10, 10, 10, 255), font=_font(34 if len(word) <= 6 else 28), anchor="mm")
             d.text((x0 + 128, 178), label, fill=(10, 10, 10, 255), font=_font(96), anchor="mm")
         else:
             d.ellipse([x0 + 8, 8, x0 + 248, 248], fill=(200, 20, 30, 255))
@@ -248,14 +250,14 @@ class _RoadIndex:
 # ------------------------------------------------------------------ main
 
 def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_style: bool = False, lamps_out=None,
-                    left_hand: bool = False):
+                    left_hand: bool = False, header=("SPEED", "LIMIT")):
     """items: [(x, y, kind, tags)] in ENU. Returns ({material: MeshBuilder}, counts, sign atlas
     image): the atlas holds a face for every speed limit used."""
     meshes = {k: MeshBuilder() for k in ("poles", "heads", "signs", "zebra", "lamps", "lamp_glow")}
     counts = {"traffic_signals": 0, "signs": 0, "street_lamps": 0, "crossings": 0, "bus_stops": 0,
               "speed_signs": 0, "stop_lines": 0}
     if not net.lines:
-        return meshes, counts, tex_signs((), us_style)
+        return meshes, counts, tex_signs((), us_style, header)
     roads = _RoadIndex(net)
     ks = -1.0 if left_hand else 1.0  # kerb side: +1 right-hand traffic, -1 left-hand
 
@@ -391,4 +393,4 @@ def build_furniture(net: Network, model, items, lamps_auto: bool = True, us_styl
         if lamps_out is not None:  # light source just under the lens, shining down
             lamps_out.append((float(q[0] + to_road[0] * 1.5), float(q[1] + to_road[1] * 1.5), float(g + 7.55)))
         counts["street_lamps"] += 1
-    return meshes, counts, tex_signs(values, us_style)
+    return meshes, counts, tex_signs(values, us_style, header)
