@@ -7,6 +7,8 @@ in the pipeline needs to change.
 """
 from __future__ import annotations
 
+from .lods import lod_out_for
+
 from pathlib import Path
 from typing import Protocol
 
@@ -73,7 +75,7 @@ class Kn5Exporter:
                     root.children.append(KNode(
                         nm, cls=2, positions=p, normals=n, uvs=uv, tangents=compute_tangents(n),
                         indices=idx, material=mat_index[m.material], cast_shadows=m.cast_shadows,
-                        visible=m.visible, transparent=m.transparent,
+                        visible=m.visible, transparent=m.transparent, lod_out=lod_out_for(m.name),
                     ))
             if g == "main":
                 for d in scene.dummies:

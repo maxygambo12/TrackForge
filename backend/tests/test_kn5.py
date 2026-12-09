@@ -128,3 +128,39 @@ def test_fast_lane_round_trip(tmp_path):
     assert abs(rec["len"][-1] - 2 * np.pi * 100 * 299 / 300) < 1.0
     size = p.stat().st_size
     assert size == 16 + 300 * 20 + 4 + 300 * 72 + 4
+
+
+def test_draw_distances_written_and_patched(tmp_path):
+    import shutil
+    import numpy as np
+    from app.export.exporter import Kn5Exporter
+    from app.export.kn5_reader import read_kn5
+    from app.export.lods import lod_out_for
+    from app.pipeline.scene import Material, Mesh, Scene, Texture
+    from app.tools.set_lods import patch_kn5
+
+    sc = Scene()
+    sc.add_texture(Texture("t.dds", b"DDS " + b"\0" * 124))
+    sc.add_material(Material("m", textures={"txDiffuse": "t.dds"}))
+    tri = (np.array([[0, 0, 0], [1, 0, 0], [0, 0, 1]], np.float32), np.tile([0, 1, 0], (3, 1)).astype(np.float32),
+           np.zeros((3, 2), np.float32), np.array([[0, 1, 2]]))
+    for name in ("1GRASS_terrain", "trees_0", "1WALL_rail", "street_signs"):
+        sc.meshes.append(Mesh(name, "m", *tri))
+    sc.meshes.append(Mesh("trees_preview", "m", *tri, game=False))  # never in the KN5
+    out = Kn5Exporter().export(sc, tmp_path, "t")
+    kn = read_kn5(out[0], load_geometry=False)
+    lods = {n.name: n.lod[1] for n in kn.root.walk() if n.cls == 2}
+    assert "trees_preview" not in lods
+    assert lods["1GRASS_terrain"] == 0.0 and lods["trees_0"] == lod_out_for("trees") > 0
+    # an old file (all zeros) gets patched in place
+    old = tmp_path / "old.kn5"
+    shutil.copy(out[0], old)
+    with open(old, "r+b") as f:
+        for n in kn.root.walk():
+            if n.cls == 2:
+                f.seek(n.lod_offset); f.write(b"\0" * 8)
+    assert patch_kn5(old) == (3, 4)
+    again = {n.name: n.lod[1] for n in read_kn5(old).root.walk() if n.cls == 2}
+    assert again == lods and patch_kn5(old) == (0, 4)
+    g = read_kn5(old)  # geometry still intact
+    assert len([n for n in g.root.walk() if n.cls == 2 and n.positions is not None and len(n.positions) == 3]) == 4

@@ -38,6 +38,8 @@ class RNode:
     indices: np.ndarray | None = None
     material: int = -1
     flags: tuple = ()
+    lod: tuple = (0.0, 0.0)  # lod in / out
+    lod_offset: int = -1  # file offset of lod_in (lod_out follows)
     children: list["RNode"] = field(default_factory=list)
 
     def walk(self):
@@ -85,12 +87,19 @@ def _node(r: _R, load_geometry: bool) -> RNode:
     elif cls == 2:
         node.flags = (r.u8(), r.u8(), r.u8())
         nv = r.i32()
-        raw = r.f.read(nv * 44)
+        if load_geometry:
+            raw = r.f.read(nv * 44)
+        else:
+            r.f.seek(nv * 44, 1)
         nidx = r.i32()
-        idx = r.f.read(nidx * 2)
+        if load_geometry:
+            idx = r.f.read(nidx * 2)
+        else:
+            r.f.seek(nidx * 2, 1)
         node.material = r.i32()
         r.i32()  # layer
-        r.f32(2)  # lod in/out
+        node.lod_offset = r.f.tell()
+        node.lod = r.f32(2)  # lod in/out
         r.f32(4)  # bounding sphere
         r.u8()  # renderable
         if load_geometry:

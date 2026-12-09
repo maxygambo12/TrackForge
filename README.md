@@ -168,6 +168,7 @@ frontend/src/
 - **Grass FX:** the CSP config enables grass FX on the terrain materials with roads as occluders. With satellite imagery, grass may also appear on fields, rooftops and so on visible in the imagery.
 - **Elevation resolution:** outside the LiDAR countries, AWS Terrain Tiles are roughly 5–30 m per pixel depending on region, so small features are smoothed away.
 - **Size limits:** selections up to 150 km². Very large areas mean large KN5s and long builds.
+- **Draw distances:** trees, signs, poles, guardrails and buildings stop being drawn beyond a few hundred metres to a few kilometres (`backend/app/export/lods.py`), so long routes stay smooth in Assetto Corsa. Ground, roads, bridges and water are always drawn; collision is unaffected. Tracks built before this can be updated in place, without rebuilding: close Assetto Corsa, then from `backend/` run `python -m app.tools.set_lods --all`.
 - **3D preview:** the browser preview shows every tree within 150 m of the route and a third of those further out (and no distant trunks), so it opens faster; the game gets them all.
 - **Units:** the app shows miles where the browser language is US or UK English, kilometres elsewhere; click the totals to switch.
 - **Trees:** a build places up to 1,500 trees per km of route (30,000–80,000), keeping the ones nearest the route when more are measured.

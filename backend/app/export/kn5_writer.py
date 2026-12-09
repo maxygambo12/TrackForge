@@ -43,6 +43,7 @@ class KNode:
     cast_shadows: bool = True
     visible: bool = True
     transparent: bool = False
+    lod_out: float = 0.0  # stop drawing beyond this distance (m); 0 = always
 
 
 class _W:
@@ -107,7 +108,7 @@ def _write_node(w: _W, node: KNode):
         w.f.write(idx.astype("<u2").tobytes())
         w.i32(node.material)
         w.i32(0)  # layer
-        w.f32(0.0, 0.0)  # lod in / out (0 = always)
+        w.f32(0.0, float(node.lod_out))  # lod in / out (0 = always)
         if n:
             lo, hi = pos.min(0), pos.max(0)
             c = (lo + hi) / 2
