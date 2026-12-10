@@ -192,3 +192,7 @@ frontend/src/
 - **Elevation:** [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) (Terrarium encoding). Sources include SRTM, USGS 3DEP/NED, GMTED2010, ETOPO1 and others; see the dataset's [attribution](https://github.com/tilezen/joerd/blob/master/docs/attribution.md).
 
 TrackForge is an independent project and is not affiliated with Kunos Simulazioni, Assetto Corsa, BeamNG, Mapbox or any track-generation service. All textures are procedurally generated.
+
+## License
+
+The TrackForge code is released under the [MIT License](LICENSE). The map, elevation, LiDAR and imagery data it downloads keep their own licences (see [Data attribution](#data-attribution)), and tracks built from them contain derived data under those terms.
